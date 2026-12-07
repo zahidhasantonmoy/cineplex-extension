@@ -134,4 +134,23 @@ describe('selectOptimalSeats', () => {
     expect(res?.strategy).toBe('best-available-fallback');
     expect(res?.seatIds).toHaveLength(2);
   });
+
+  it('falls back to any available category when preferred category is sold out', () => {
+    const seats = makeHallSeats().map((s) =>
+      s.category === 'semi-recliner' ? { ...s, status: 'Booked' } : s
+    );
+    const res = selectOptimalSeats({
+      seats,
+      pricing: PRICING,
+      count: 2,
+      category: 'semi-recliner',
+      zone: 'middle',
+      fallbackToAnyCategory: true,
+    });
+
+    expect(res).not.toBeNull();
+    expect(res?.strategy).toBe('category-fallback');
+    expect(res?.seats.every((s) => s.category === 'premium')).toBe(true);
+    expect(res?.seatIds).toHaveLength(2);
+  });
 });

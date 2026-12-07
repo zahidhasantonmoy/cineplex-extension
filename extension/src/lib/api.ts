@@ -4,6 +4,7 @@ import {
   type AvailabilityResponse,
   type Movie,
   type Showtime,
+  type TimeWindow,
   type Venue,
 } from './types';
 import { isValidUuid } from './validators';
@@ -84,11 +85,35 @@ export async function fetchVenues(fetchFn: typeof fetch = fetch): Promise<Venue[
 }
 
 export async function fetchActiveMovies(fetchFn: typeof fetch = fetch): Promise<Movie[]> {
-  const url = `${getApiBase()}/catalog/api/movies?listing=active&orgId=${STAR_CINEPLEX_ORG_ID}`;
-  const raw = await fetchJson<unknown>(url, { fetchFn });
-  return unwrapArray<Movie>(raw).sort((a, b) =>
-    (a.title?.en ?? '').localeCompare(b.title?.en ?? '')
-  );
+  // Fetch both active (now showing) and upcoming movies so users can arm drops like Doomsday early
+  const [activeRaw, allRaw] = await Promise.all([
+    fetchJson<unknown>(
+      `${getApiBase()}/catalog/api/movies?listing=active&orgId=${STAR_CINEPLEX_ORG_ID}`,
+      { fetchFn }
+    ).catch(() => []),
+    fetchJson<unknown>(`${getApiBase()}/catalog/api/movies`, { fetchFn }).catch(() => []),
+  ]);
+
+  const byId = new Map<string, Movie>();
+  for (const m of [...unwrapArray<Movie>(allRaw), ...unwrapArray<Movie>(activeRaw)]) {
+    if (m?.id) byId.set(m.id, m);
+  }
+
+  return Array.from(byId.values()).sort((a, b) => {
+    const aUp = Boolean(a.isUpcoming && !a.isNowShowing);
+    const bUp = Boolean(b.isUpcoming && !b.isNowShowing);
+    if (aUp !== bUp) return aUp ? 1 : -1; // Now Showing first, then Upcoming
+    return (a.title?.en ?? '').localeCompare(b.title?.en ?? '');
+  });
+}
+
+export function matchesTimeWindow(time24: string, window: TimeWindow): boolean {
+  if (window === 'any') return true;
+  const hour = Number.parseInt(time24.split(':')[0] ?? '0', 10);
+  if (Number.isNaN(hour)) return true;
+  if (window === 'morning') return hour < 12;
+  if (window === 'afternoon') return hour >= 12 && hour < 17;
+  return hour >= 17;
 }
 
 export async function fetchShows(

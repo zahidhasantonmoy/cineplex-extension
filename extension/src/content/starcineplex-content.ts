@@ -1,47 +1,101 @@
+import { selectOptimalSeats } from '../lib/seatSelector';
 import {
   API_BASE,
   SITE_BASE,
   type AuthCheckResponse,
+  type AvailabilityResponse,
   type BookingExecutionResponse,
   type PaymentMethod,
+  type SeatZone,
+  type ShowPricing,
 } from '../lib/types';
 import {
   isTrustedExtensionSender,
   isValidBdPhone,
   isValidUuid,
-  isWithinBudget,
   sanitizeSeatIds,
   validateBookingPayload,
 } from '../lib/validators';
 
 const AUTO_CHECKOUT_KEY = 'sc_autobooker_checkout';
 const CHECKOUT_HANDOFF_TTL_MS = 120_000;
+const TURNSTILE_ALERT_DELAY_MS = 8_000;
+const MAX_LOCK_ATTEMPTS = 5;
 
 interface PendingCheckoutConfig {
   phone: string;
   paymentMethod: PaymentMethod;
-  maxBudgetPaisa: number;
   autoClickPay: boolean;
   createdAt: number;
 }
 
 async function getBearerToken(): Promise<{ token: string; source?: string } | null> {
-  const res = await fetch(`${SITE_BASE}/api/auth/token`, {
-    method: 'GET',
-    credentials: 'include',
-    headers: { Accept: 'application/json' },
-  });
+  const fetchToken = () =>
+    fetch(`${SITE_BASE}/api/auth/token`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    });
+
+  let res = await fetchToken();
+  if (res.status === 401) {
+    const refreshRes = await fetch(`${SITE_BASE}/api/auth/refresh`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    }).catch(() => null);
+    if (refreshRes?.ok) {
+      res = await fetchToken();
+    }
+  }
+
   if (!res.ok) return null;
   const data = (await res.json()) as { accessToken?: string; source?: string };
   if (!data.accessToken) return null;
   return { token: data.accessToken, source: data.source };
 }
 
+async function getAuthenticatedEmail(): Promise<string | undefined> {
+  try {
+    const res = await fetch(`${SITE_BASE}/api/auth/me`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return undefined;
+    const data = (await res.json()) as { user?: { email?: string }; email?: string };
+    return data.user?.email ?? data.email;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * React 18/19 controlled-input setter: resets React's internal _valueTracker
+ * and dispatches native InputEvent + change event so Next.js state always updates.
+ */
 function setReactInputValue(el: HTMLInputElement, value: string): void {
+  el.focus();
+  const prevValue = el.value;
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
   setter?.call(el, value);
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+
+  const tracker = (el as HTMLInputElement & { _valueTracker?: { setValue: (v: string) => void } })
+    ._valueTracker;
+  if (tracker) {
+    tracker.setValue(prevValue === value ? '' : prevValue);
+  }
+
+  el.dispatchEvent(
+    new InputEvent('input', {
+      bubbles: true,
+      cancelable: true,
+      inputType: 'insertText',
+      data: value,
+    })
+  );
   el.dispatchEvent(new Event('change', { bubbles: true }));
+  el.blur();
 }
 
 function waitForElement<T extends Element>(
@@ -69,28 +123,16 @@ function waitForElement<T extends Element>(
   });
 }
 
-function parseDisplayedPaisa(): number | null {
-  const totalEl = document.querySelector<HTMLElement>('[data-testid="tenant-checkout-total"]');
-  const text = totalEl?.textContent ?? '';
-  const match = text.match(/৳\s*([\d,]+(?:\.\d{1,2})?)/);
-  if (match) {
-    const amount = Number.parseFloat(match[1].replace(/,/g, ''));
-    if (Number.isFinite(amount)) return Math.round(amount * 100);
-  }
-  const payBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-    /Pay\s+৳/i.test(b.textContent ?? '')
+function hasTurnstileToken(): boolean {
+  const inputs = Array.from(
+    document.querySelectorAll<HTMLInputElement>(
+      'input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"][id$="_response"]'
+    )
   );
-  const btnMatch = payBtn?.textContent?.match(/৳\s*([\d,]+(?:\.\d{1,2})?)/);
-  if (btnMatch) {
-    const amount = Number.parseFloat(btnMatch[1].replace(/,/g, ''));
-    if (Number.isFinite(amount)) return Math.round(amount * 100);
-  }
-  return null;
+  return inputs.some((el) => (el.value ?? '').trim().length > 10);
 }
 
 async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<void> {
-  if (!isValidBdPhone(config.phone)) return;
-
   const termsCheckbox = await waitForElement<HTMLInputElement>(
     () =>
       document.querySelector<HTMLInputElement>('input#tenant-terms-accept') ??
@@ -110,10 +152,12 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
     targetRadio.click();
   }
 
-  // 2. Fill phone input if present & empty
-  const phoneInput = document.querySelector<HTMLInputElement>('input#tenant-checkout-phone');
-  if (phoneInput && !phoneInput.value.trim()) {
-    setReactInputValue(phoneInput, config.phone);
+  // 2. Fill phone input ONLY if user provided a valid phone & field is empty
+  if (config.phone && isValidBdPhone(config.phone)) {
+    const phoneInput = document.querySelector<HTMLInputElement>('input#tenant-checkout-phone');
+    if (phoneInput && !phoneInput.value.trim()) {
+      setReactInputValue(phoneInput, config.phone);
+    }
   }
 
   // 3. Accept terms checkbox
@@ -121,15 +165,10 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
     termsCheckbox.click();
   }
 
-  // 4. Optional auto-click Pay (strictly guarded by Max Budget check)
+  // 4. Optional auto-click Pay
   if (!config.autoClickPay) return;
 
   await new Promise((r) => setTimeout(r, 350));
-  const displayedPaisa = parseDisplayedPaisa();
-  if (displayedPaisa === null || !isWithinBudget(displayedPaisa, config.maxBudgetPaisa)) {
-    return;
-  }
-
   const payButton =
     document.querySelector<HTMLButtonElement>('button[aria-label^="Pay "]') ??
     Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
@@ -141,7 +180,103 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
   }
 }
 
-// Run one-time auto-checkout hydration when arriving on /checkout
+async function fillLoginFormAndMonitorTurnstile(payload: {
+  email: string;
+  password: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const emailInput = await waitForElement<HTMLInputElement>(
+    () =>
+      document.querySelector<HTMLInputElement>('input[name="email"]') ??
+      document.querySelector<HTMLInputElement>('input[type="email"]'),
+    12_000
+  );
+  const passwordInput =
+    document.querySelector<HTMLInputElement>('input[name="password"]') ??
+    document.querySelector<HTMLInputElement>('input[type="password"]');
+
+  if (!emailInput || !passwordInput) {
+    return { ok: false, error: 'Login form inputs not found on page.' };
+  }
+
+  const applyCredentials = () => {
+    const currentEmail =
+      document.querySelector<HTMLInputElement>('input[name="email"]') ??
+      document.querySelector<HTMLInputElement>('input[type="email"]');
+    const currentPass =
+      document.querySelector<HTMLInputElement>('input[name="password"]') ??
+      document.querySelector<HTMLInputElement>('input[type="password"]');
+
+    if (payload.email && currentEmail && currentEmail.value !== payload.email) {
+      setReactInputValue(currentEmail, payload.email);
+    }
+    if (payload.password && currentPass && currentPass.value !== payload.password) {
+      setReactInputValue(currentPass, payload.password);
+    }
+  };
+
+  // Fill immediately + guard against Next.js hydration clearing email right after mount
+  applyCredentials();
+  setTimeout(applyCredentials, 400);
+  setTimeout(applyCredentials, 1200);
+
+  // Watch form submit so Side Panel auto-syncs right after user clicks Sign In
+  const form =
+    document.querySelector<HTMLFormElement>('form[data-testid="password-sign-in"]') ??
+    emailInput.closest('form');
+  if (form && !form.dataset.scWatcherAttached) {
+    form.dataset.scWatcherAttached = '1';
+    form.addEventListener('submit', () => {
+      let attempts = 0;
+      const pollId = setInterval(() => {
+        attempts += 1;
+        void getBearerToken().then((auth) => {
+          if (auth) {
+            clearInterval(pollId);
+            void chrome.runtime.sendMessage({ type: 'LOGIN_COMPLETED' }).catch(() => {});
+          } else if (attempts >= 12) {
+            clearInterval(pollId);
+          }
+        });
+      }, 1000);
+    });
+  }
+
+  // Passive read-only monitor for Turnstile (NEVER touches/clicks/bypasses Turnstile).
+  // Polls every 500ms: notifies READY immediately when token appears; alerts after 8s if still empty.
+  const startTime = Date.now();
+  let alerted = false;
+  const turnstilePoll = setInterval(() => {
+    if (!window.location.pathname.startsWith('/login')) {
+      clearInterval(turnstilePoll);
+      return;
+    }
+
+    if (hasTurnstileToken()) {
+      clearInterval(turnstilePoll);
+      void chrome.runtime.sendMessage({ type: 'LOGIN_TURNSTILE_READY' }).catch(() => {});
+      return;
+    }
+
+    const elapsed = Date.now() - startTime;
+    if (!alerted && elapsed >= TURNSTILE_ALERT_DELAY_MS) {
+      alerted = true;
+      void chrome.runtime
+        .sendMessage({
+          type: 'LOGIN_ALERT_TURNSTILE',
+          message:
+            'Cloudflare Turnstile needs manual verification — please solve it and click Sign In.',
+        })
+        .catch(() => {});
+    }
+
+    if (elapsed >= 60_000) {
+      clearInterval(turnstilePoll);
+    }
+  }, 500);
+
+  return { ok: true };
+}
+
 function checkPendingCheckoutOnLoad(): void {
   if (!window.location.pathname.startsWith('/checkout')) return;
   const raw = sessionStorage.getItem(AUTO_CHECKOUT_KEY);
@@ -161,8 +296,14 @@ async function executeBooking(payload: {
   seatIds: string[];
   phone: string;
   paymentMethod: PaymentMethod;
-  maxBudgetPaisa: number;
   autoClickPay: boolean;
+  retryOptions?: {
+    count: number;
+    category: string;
+    zone: SeatZone;
+    fallbackToAnyCategory: boolean;
+    pricing: ShowPricing[];
+  };
 }): Promise<BookingExecutionResponse> {
   const validation = validateBookingPayload(payload);
   if (!validation.valid) {
@@ -177,7 +318,8 @@ async function executeBooking(payload: {
     };
   }
 
-  const seats = sanitizeSeatIds(payload.seatIds);
+  let candidateSeats = sanitizeSeatIds(payload.seatIds);
+  const excludedSeats = new Set<string>();
   const ticketId = crypto.randomUUID();
 
   // Warm inventory affinity cookie (kichole_inv_aff)
@@ -187,28 +329,82 @@ async function executeBooking(payload: {
     headers: { Accept: 'application/json' },
   });
 
-  // Step 1: Lock seats (4-minute hold)
-  const lockRes = await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/lock-seats`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: {
-      Authorization: `Bearer ${auth.token}`,
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      ticketId,
-      bookingId: ticketId,
-      seatIds: seats,
-    }),
-  });
+  // High-traffic resilient lock loop: retries up to 5x on 409 seat-steal or 429/5xx bursts
+  let locked = false;
+  let lastError = 'Seat lock failed.';
 
-  if (!lockRes.ok) {
+  for (let attempt = 1; attempt <= MAX_LOCK_ATTEMPTS; attempt++) {
+    const lockRes = await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/lock-seats`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        ticketId,
+        bookingId: ticketId,
+        seatIds: candidateSeats,
+      }),
+    });
+
+    if (lockRes.ok) {
+      locked = true;
+      break;
+    }
+
     const errText = await lockRes.text().catch(() => '');
-    return {
-      ok: false,
-      error: `Seat lock failed (${lockRes.status}): ${errText || 'Seats may already be taken.'}`,
-    };
+    lastError = `Seat lock failed (${lockRes.status}): ${errText || 'Seats may already be taken.'}`;
+
+    // Peak-traffic 429 / 5xx backoff retry
+    if (lockRes.status === 429 || lockRes.status >= 500) {
+      const retryAfter = Number.parseInt(lockRes.headers.get('Retry-After') ?? '', 10);
+      const waitMs = Number.isFinite(retryAfter)
+        ? Math.min(1500, retryAfter * 1000)
+        : 350 + Math.floor(Math.random() * 250);
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+
+    // Seat-steal conflict (409/400): re-fetch live availability, exclude taken seats, pick next best!
+    if ((lockRes.status === 409 || lockRes.status === 400) && payload.retryOptions) {
+      candidateSeats.forEach((s) => excludedSeats.add(s.toUpperCase()));
+      const availRes = await fetch(
+        `${API_BASE}/inventory/api/shows/${payload.showId}/availability`,
+        {
+          method: 'GET',
+          credentials: 'include',
+          headers: { Accept: 'application/json' },
+        }
+      ).catch(() => null);
+
+      if (!availRes?.ok) break;
+      const avail = (await availRes.json()) as AvailabilityResponse;
+      const remainingSeats = avail.seats.filter(
+        (s) => !excludedSeats.has(s.seatId.toUpperCase())
+      );
+      const nextPick = selectOptimalSeats({
+        seats: remainingSeats,
+        pricing: payload.retryOptions.pricing,
+        count: payload.retryOptions.count,
+        category: payload.retryOptions.category,
+        zone: payload.retryOptions.zone,
+        fallbackToAnyCategory: payload.retryOptions.fallbackToAnyCategory,
+      });
+
+      if (!nextPick || nextPick.seatIds.length === 0) {
+        break;
+      }
+      candidateSeats = nextPick.seatIds;
+      continue;
+    }
+
+    break;
+  }
+
+  if (!locked) {
+    return { ok: false, error: lastError };
   }
 
   // Step 2: Extend lock (10-minute checkout hold)
@@ -222,12 +418,11 @@ async function executeBooking(payload: {
     },
     body: JSON.stringify({
       ticketId,
-      seatIds: seats,
+      seatIds: candidateSeats,
     }),
   });
 
   if (!extendRes.ok) {
-    // Cleanup lock if extend fails
     await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/release-seats`, {
       method: 'POST',
       credentials: 'include',
@@ -235,7 +430,7 @@ async function executeBooking(payload: {
         Authorization: `Bearer ${auth.token}`,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ ticketId, bookingId: ticketId, seatIds: seats }),
+      body: JSON.stringify({ ticketId, bookingId: ticketId, seatIds: candidateSeats }),
     }).catch(() => {});
     return { ok: false, error: `Failed to extend seat lock (${extendRes.status}).` };
   }
@@ -246,9 +441,8 @@ async function executeBooking(payload: {
     failedSeats?: string[];
   };
 
-  const lockedSeats = extendData.seatsExtended?.length ? extendData.seatsExtended : seats;
+  const lockedSeats = extendData.seatsExtended?.length ? extendData.seatsExtended : candidateSeats;
 
-  // Step 3: Seed Next.js checkout handoff + one-time auto-fill config
   sessionStorage.setItem(
     'tenant-direct-checkout',
     JSON.stringify({
@@ -261,15 +455,13 @@ async function executeBooking(payload: {
   );
 
   const pendingConfig: PendingCheckoutConfig = {
-    phone: payload.phone,
+    phone: (payload.phone ?? '').trim(),
     paymentMethod: payload.paymentMethod,
-    maxBudgetPaisa: payload.maxBudgetPaisa,
     autoClickPay: payload.autoClickPay,
     createdAt: Date.now(),
   };
   sessionStorage.setItem(AUTO_CHECKOUT_KEY, JSON.stringify(pendingConfig));
 
-  // Navigate to /checkout?lang=en shortly after returning response to extension
   setTimeout(() => {
     window.location.href = `${SITE_BASE}/checkout?lang=en`;
   }, 80);
@@ -329,15 +521,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === 'CHECK_AUTH') {
     void getBearerToken()
-      .then((auth): AuthCheckResponse => ({
-        ok: true,
-        authenticated: Boolean(auth),
-        source: auth?.source,
-      }))
+      .then(async (auth): Promise<AuthCheckResponse> => {
+        if (!auth) {
+          return { ok: true, authenticated: false };
+        }
+        const email = await getAuthenticatedEmail();
+        return {
+          ok: true,
+          authenticated: true,
+          email,
+          source: auth.source,
+        };
+      })
       .catch((err): AuthCheckResponse => ({
         ok: false,
         authenticated: false,
         error: err instanceof Error ? err.message : 'Auth check failed',
+      }))
+      .then(sendResponse);
+    return true;
+  }
+
+  if (message?.type === 'FILL_LOGIN_FORM') {
+    void fillLoginFormAndMonitorTurnstile(message.payload)
+      .catch((err) => ({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to fill login form',
       }))
       .then(sendResponse);
     return true;

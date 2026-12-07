@@ -78,8 +78,10 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     // 3. Verify Smart Auto-Pick target seats & price appear
     await expect(sidepanel.getByText(/Target:/i)).toBeVisible({ timeout: 15_000 });
 
-    // 4. Expand Live Mini Seat Map & test manual seat override
+    // 4. Expand Live Mini Seat Map & verify Open/Booked/Locked counts + manual override
     await sidepanel.getByRole('button', { name: /Live Mini Seat Map/i }).click();
+    await expect(sidepanel.getByText(/Booked:\s*\d+/i)).toBeVisible();
+    await expect(sidepanel.getByText(/Locked:\s*\d+/i)).toBeVisible();
     const openSeatBtn = sidepanel
       .locator('button[aria-label^="Seat "][aria-label$=", Available"]')
       .first();
@@ -89,18 +91,22 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await sidepanel.getByRole('button', { name: /Clear manual \(1\)/i }).click();
     await expect(sidepanel.getByRole('button', { name: /Clear manual/i })).toHaveCount(0);
 
-    // 5. Verify Checkout form validation (phone, max budget cap, payment method, auto-click toggle)
+    // 4b. Verify Auto-Sync (10s), BOTH Go to Login + Quick Login, and Schedule Drop controls
+    await expect(sidepanel.getByRole('button', { name: /Auto \d+s/i })).toBeVisible();
+    await expect(sidepanel.getByRole('button', { name: /Go to Login/i })).toBeVisible();
+    await expect(sidepanel.locator('#schedule-launch-input')).toBeVisible();
+    await expect(sidepanel.locator('#time-window-select')).toBeVisible();
+    await expect(sidepanel.locator('#max-budget')).toHaveCount(0);
+
+    // 5. Verify Checkout form validation (phone is OPTIONAL; no Max Budget)
     const phoneInput = sidepanel.locator('#checkout-phone');
+    await expect(phoneInput).toHaveValue('');
     await phoneInput.fill('012');
     await expect(phoneInput).toHaveClass(/border-rose-500/);
+    await phoneInput.fill('');
+    await expect(phoneInput).not.toHaveClass(/border-rose-500/);
     await phoneInput.fill('01712345678');
     await expect(phoneInput).not.toHaveClass(/border-rose-500/);
-
-    const budgetInput = sidepanel.locator('#max-budget');
-    await budgetInput.fill('100');
-    await expect(sidepanel.getByText(/exceed your ৳100 safety cap/i)).toBeVisible();
-    await budgetInput.fill('2000');
-    await expect(sidepanel.getByText(/safety cap/i)).toHaveCount(0);
 
     const cardsBtn = sidepanel.getByRole('button', { name: /Cards & more/i });
     await cardsBtn.click();
@@ -112,19 +118,36 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await autoPayCheckbox.uncheck();
     await expect(autoPayCheckbox).not.toBeChecked();
 
-    // 6. Test REAL Service Worker START_SNIPER -> STOP_SNIPER + chrome.alarms
-    const sniperBtn = sidepanel.getByRole('button', { name: /^Sniper$/i });
-    await sniperBtn.click();
+    // 6. Test REAL Service Worker START_SNIPER (Burst) -> STOP_SNIPER
+    const burstBtn = sidepanel.getByRole('button', { name: /^(Burst|Sniper)$/i });
+    await burstBtn.click();
     const stopBtn = sidepanel.getByRole('button', { name: /^Stop$/i });
     await expect(stopBtn).toBeVisible({ timeout: 5_000 });
     await stopBtn.click();
-    await expect(sidepanel.getByRole('button', { name: /^Sniper$/i })).toBeVisible({ timeout: 5_000 });
+    await expect(sidepanel.getByRole('button', { name: /^(Burst|Sniper)$/i })).toBeVisible({
+      timeout: 5_000,
+    });
 
-    // 7. Test REAL Content Script injection on https://starcineplex.com + CHECK_AUTH bridge
-    const cineplexPage = await context.newPage();
-    await cineplexPage.goto('https://starcineplex.com/showtimes', { waitUntil: 'domcontentloaded' });
-    await cineplexPage.waitForTimeout(1000);
+    // 7. Test REAL Quick Login form fill on https://starcineplex.com/login (verifies BOTH email & password stick!)
+    await sidepanel.getByRole('button', { name: /Quick Login/i }).click();
+    await sidepanel.locator('#quick-login-email').fill('test.autobooker@example.com');
+    await sidepanel.locator('#quick-login-password').fill('TestPass123!');
+    await sidepanel.getByRole('button', { name: /Fill & Open Login/i }).click();
 
+    await expect
+      .poll(() => context.pages().some((p) => p.url().includes('starcineplex.com/login')), {
+        timeout: 15_000,
+      })
+      .toBe(true);
+
+    const loginPage = context.pages().find((p) => p.url().includes('starcineplex.com/login'))!;
+    await loginPage.waitForTimeout(1600);
+    await expect(loginPage.locator('input[name="email"]')).toHaveValue(
+      'test.autobooker@example.com'
+    );
+    await expect(loginPage.locator('input[name="password"]')).toHaveValue('TestPass123!');
+
+    // Also verify CHECK_AUTH bridge responds cleanly
     const authResponse = await sidepanel.evaluate(async () => {
       return await chrome.runtime.sendMessage({ type: 'CHECK_AUTH' });
     });
@@ -133,7 +156,7 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     // 8. Verify Activity Log recorded live sync & sniper events
     await sidepanel.getByRole('button', { name: /Activity Log/i }).click();
     await expect(sidepanel.getByText(/Synced live catalog:/i)).toBeVisible();
-    await expect(sidepanel.getByText(/Sniper active/i)).toBeVisible();
+    await expect(sidepanel.getByText(/Burst Sniper active|Sniper active/i)).toBeVisible();
     await expect(sidepanel.getByText(/Sniper polling stopped/i)).toBeVisible();
 
     // 9. Verify zero console / page errors and zero horizontal overflow

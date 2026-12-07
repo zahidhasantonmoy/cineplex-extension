@@ -59,16 +59,33 @@ describe('security & input validators', () => {
     ).toBe(false);
   });
 
-  it('validates full booking payload and formats BDT', () => {
+  it('validates full booking payload without max budget and formats BDT', () => {
     expect(
       validateBookingPayload({
         showId: 'af517b58-6747-4f00-be15-b3986a1d3383',
         seatIds: ['A01', 'A02'],
         phone: '01712345678',
         paymentMethod: 'sslcommerz-banglaqr',
-        maxBudgetPaisa: 100000,
       })
     ).toEqual({ valid: true });
+
+    expect(
+      validateBookingPayload({
+        showId: 'af517b58-6747-4f00-be15-b3986a1d3383',
+        seatIds: ['A01', 'A02'],
+        phone: '',
+        paymentMethod: 'sslcommerz-banglaqr',
+      })
+    ).toEqual({ valid: true });
+
+    expect(
+      validateBookingPayload({
+        showId: 'af517b58-6747-4f00-be15-b3986a1d3383',
+        seatIds: ['A01', 'A02'],
+        phone: '012',
+        paymentMethod: 'sslcommerz-banglaqr',
+      }).valid
+    ).toBe(false);
 
     expect(formatBdt(40000)).toBe('৳400');
     expect(formatBdt(45050)).toBe('৳450.50');

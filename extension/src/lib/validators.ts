@@ -88,14 +88,12 @@ export function validateBookingPayload(payload: unknown): {
   if (seats.length === 0 || seats.length > MAX_SEATS_PER_BOOKING) {
     return { valid: false, error: 'Select between 1 and 10 valid seats.' };
   }
-  if (!isValidBdPhone(p.phone)) {
-    return { valid: false, error: 'Enter a valid Bangladeshi phone number (01[3-9]XXXXXXXX).' };
+  const phoneStr = typeof p.phone === 'string' ? p.phone.trim() : '';
+  if (phoneStr.length > 0 && !isValidBdPhone(phoneStr)) {
+    return { valid: false, error: 'Enter a valid Bangladeshi phone number (01[3-9]XXXXXXXX) or leave blank.' };
   }
   if (!isValidPaymentMethod(p.paymentMethod)) {
     return { valid: false, error: 'Invalid payment method.' };
-  }
-  if (typeof p.maxBudgetPaisa !== 'number' || p.maxBudgetPaisa <= 0) {
-    return { valid: false, error: 'Max budget must be greater than 0.' };
   }
   return { valid: true };
 }

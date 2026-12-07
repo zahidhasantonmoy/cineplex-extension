@@ -5,6 +5,7 @@ import {
   fetchVenues,
   formatShowTime12h,
   isShowBookable,
+  matchesTimeWindow,
 } from '../lib/api';
 import type { Showtime } from '../lib/types';
 
@@ -59,5 +60,13 @@ describe('api client helpers', () => {
     expect(isShowBookable(show, new Date('2026-12-08T12:30:00+06:00'))).toBe(true);
     // 13:15 Dhaka time -> 45 mins before show -> closed
     expect(isShowBookable(show, new Date('2026-12-08T13:15:00+06:00'))).toBe(false);
+  });
+
+  it('matches showtime time windows accurately', () => {
+    expect(matchesTimeWindow('10:30', 'morning')).toBe(true);
+    expect(matchesTimeWindow('14:00', 'morning')).toBe(false);
+    expect(matchesTimeWindow('14:00', 'afternoon')).toBe(true);
+    expect(matchesTimeWindow('19:30', 'evening')).toBe(true);
+    expect(matchesTimeWindow('19:30', 'any')).toBe(true);
   });
 });

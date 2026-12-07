@@ -87,21 +87,26 @@ export interface AvailabilityResponse {
 
 export type SeatZone = 'middle' | 'back' | 'front' | 'any';
 export type PaymentMethod = 'sslcommerz-banglaqr' | 'sslcommerz';
+export type TimeWindow = 'any' | 'morning' | 'afternoon' | 'evening';
 
 export interface BookingPreferences {
   venueId: string;
   movieId: string;
   date: string;
   showId: string;
+  timeWindow: TimeWindow;
   category: string; // 'any' or exact category slug e.g. 'premium', 'semi-recliner'
   seatCount: number;
   zone: SeatZone;
   manualSeatIds: string[];
   phone: string;
   paymentMethod: PaymentMethod;
-  maxBudgetBdt: number;
   autoClickPay: boolean;
   sniperIntervalSec: number;
+  fallbackToAnyCategory: boolean;
+  autoSyncEnabled: boolean;
+  scheduledLaunchAt: string; // datetime-local string or empty
+  burstMode: boolean;
 }
 
 export interface ActiveHold {
@@ -123,13 +128,31 @@ export interface SeatSelectionResult {
   seats: Seat[];
   seatIds: string[];
   totalPaisa: number;
-  strategy: 'manual' | 'contiguous-auto' | 'best-available-fallback';
+  strategy: 'manual' | 'contiguous-auto' | 'best-available-fallback' | 'category-fallback';
   reason: string;
 }
 
 // Extension runtime messaging protocol (strictly validated)
 export type ExtensionMessage =
   | { type: 'CHECK_AUTH' }
+  | { type: 'LOGOUT' }
+  | {
+      type: 'QUICK_LOGIN';
+      payload: {
+        email: string;
+        password: string;
+      };
+    }
+  | {
+      type: 'FILL_LOGIN_FORM';
+      payload: {
+        email: string;
+        password: string;
+      };
+    }
+  | { type: 'LOGIN_ALERT_TURNSTILE'; message: string }
+  | { type: 'LOGIN_TURNSTILE_READY' }
+  | { type: 'LOGIN_COMPLETED' }
   | {
       type: 'EXECUTE_BOOKING';
       payload: {
@@ -137,8 +160,14 @@ export type ExtensionMessage =
         seatIds: string[];
         phone: string;
         paymentMethod: PaymentMethod;
-        maxBudgetPaisa: number;
         autoClickPay: boolean;
+        retryOptions?: {
+          count: number;
+          category: string;
+          zone: SeatZone;
+          fallbackToAnyCategory: boolean;
+          pricing: ShowPricing[];
+        };
       };
     }
   | {
@@ -160,14 +189,23 @@ export type ExtensionMessage =
       payload: {
         phone: string;
         paymentMethod: PaymentMethod;
-        maxBudgetPaisa: number;
         autoClickPay: boolean;
       };
-    };
+    }
+  | {
+      type: 'SCHEDULE_DROP';
+      payload: {
+        targetEpochMs: number;
+        prefs: BookingPreferences;
+      };
+    }
+  | { type: 'CANCEL_SCHEDULE' }
+  | { type: 'GET_SCHEDULE_STATUS' };
 
 export interface AuthCheckResponse {
   ok: boolean;
   authenticated: boolean;
+  email?: string;
   source?: string;
   error?: string;
 }

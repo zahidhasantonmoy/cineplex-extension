@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Armchair,
@@ -9,8 +9,14 @@ import {
   Clock,
   CreditCard,
   ExternalLink,
+  Eye,
+  EyeOff,
   Film,
+  Flame,
+  KeyRound,
   Loader2,
+  LogIn,
+  LogOut,
   MapPin,
   QrCode,
   Radar,
@@ -18,7 +24,9 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Timer,
   Trash2,
+  Volume2,
   Zap,
 } from 'lucide-react';
 import {
@@ -30,6 +38,7 @@ import {
   formatDateLabel,
   formatShowTime12h,
   isShowBookable,
+  matchesTimeWindow,
 } from '../lib/api';
 import { selectOptimalSeats } from '../lib/seatSelector';
 import {
@@ -42,43 +51,62 @@ import {
   type PaymentMethod,
   type SeatZone,
   type Showtime,
+  type TimeWindow,
   type Venue,
 } from '../lib/types';
-import { formatBdt, isValidBdPhone, isWithinBudget } from '../lib/validators';
+import { formatBdt, isValidBdPhone } from '../lib/validators';
+import { playAlertChime } from './audioAlert';
 import {
+  cancelScheduledDrop,
   checkAuthStatus,
+  getScheduleStatus,
   getSniperStatus,
   isExtensionContext,
   loadSavedPreferences,
+  loadSessionCredentials,
   openLoginTab,
   savePreferences,
+  saveSessionCredentials,
+  scheduleDrop,
   startSniper,
   stopSniper,
   triggerBooking,
+  triggerLogout,
+  triggerQuickLogin,
   triggerReleaseHold,
 } from './chromeBridge';
 import { MiniSeatMap } from './components/MiniSeatMap';
+
+const AUTO_SYNC_INTERVAL_SEC = 10;
 
 const DEFAULT_PREFS: BookingPreferences = {
   venueId: '',
   movieId: '',
   date: '',
   showId: '',
+  timeWindow: 'any',
   category: 'any',
   seatCount: 2,
   zone: 'middle',
   manualSeatIds: [],
   phone: '',
   paymentMethod: 'sslcommerz-banglaqr',
-  maxBudgetBdt: 2000,
   autoClickPay: false,
   sniperIntervalSec: 15,
+  fallbackToAnyCategory: true,
+  autoSyncEnabled: true,
+  scheduledLaunchAt: '',
+  burstMode: true,
 };
 
-function formatCountdown(expiresAtIso: string, nowMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.parse(expiresAtIso) - nowMs) / 1000));
-  const mins = Math.floor(diffSec / 60);
+function formatCountdown(targetMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
   const secs = diffSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
@@ -90,12 +118,31 @@ export function App() {
   const [availability, setAvailability] = useState<AvailabilityResponse | null>(null);
 
   const [prefs, setPrefs] = useState<BookingPreferences>(DEFAULT_PREFS);
+  const prefsRef = useRef<BookingPreferences>(DEFAULT_PREFS);
+  const hasHydratedPrefs = useRef(false);
+
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingSeats, setLoadingSeats] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [autoSyncCountdown, setAutoSyncCountdown] = useState(AUTO_SYNC_INTERVAL_SEC);
 
-  const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'unauthenticated'>('checking');
+  const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'unauthenticated'>(
+    'checking'
+  );
+  const [authEmail, setAuthEmail] = useState<string | undefined>(undefined);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+
+  // Session-only Quick Login credentials
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showQuickLogin, setShowQuickLogin] = useState(false);
+  const [quickLoginBusy, setQuickLoginBusy] = useState(false);
+  const [turnstileStatus, setTurnstileStatus] = useState<'idle' | 'ready' | 'needs_manual'>('idle');
+  const [turnstileNotice, setTurnstileNotice] = useState<string | null>(null);
+
   const [sniperActive, setSniperActive] = useState(false);
+  const [scheduledTargetMs, setScheduledTargetMs] = useState<number | null>(null);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [activeHold, setActiveHold] = useState<ActiveHold | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -103,6 +150,10 @@ export function App() {
   const [showSeatMap, setShowSeatMap] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
+
+  useEffect(() => {
+    prefsRef.current = prefs;
+  }, [prefs]);
 
   const addLog = useCallback((level: ActivityLogEntry['level'], message: string) => {
     setLogs((prev) => [
@@ -116,69 +167,197 @@ export function App() {
     ]);
   }, []);
 
-  // Tick countdown clock when a hold is active
+  // Tick 1s clock whenever hold or scheduled drop countdown is active
   useEffect(() => {
-    if (!activeHold) return;
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    if (!activeHold && !scheduledTargetMs) return;
+    const id = setInterval(() => {
+      const now = Date.now();
+      setNowMs(now);
+      if (scheduledTargetMs && now >= scheduledTargetMs) {
+        setScheduledTargetMs(null);
+        void getSniperStatus().then((s) => setSniperActive(Boolean(s.active)));
+      }
+    }, 1000);
     return () => clearInterval(id);
-  }, [activeHold]);
+  }, [activeHold, scheduledTargetMs]);
 
-  // Persist user preferences cleanly
   useEffect(() => {
-    void savePreferences(prefs);
+    if (hasHydratedPrefs.current) {
+      void savePreferences(prefs);
+    }
   }, [prefs]);
 
+  useEffect(() => {
+    if (loginEmail || loginPassword) {
+      void saveSessionCredentials({ email: loginEmail, password: loginPassword });
+    }
+  }, [loginEmail, loginPassword]);
+
   const refreshAuth = useCallback(async () => {
-    setAuthState('checking');
     const res = await checkAuthStatus();
     setAuthState(res.authenticated ? 'authenticated' : 'unauthenticated');
+    setAuthEmail(res.email);
+    if (res.authenticated) {
+      setTurnstileStatus('idle');
+      setTurnstileNotice(null);
+      setShowQuickLogin(false);
+    }
+    return res.authenticated;
   }, []);
 
-  const loadLiveCatalog = useCallback(async () => {
-    setLoadingCatalog(true);
-    setCatalogError(null);
-    try {
-      const [vList, mList, sList, win] = await Promise.all([
-        fetchVenues(),
-        fetchActiveMovies(),
-        fetchShows(),
-        fetchScheduleWindow().catch(() => ({ visibilityHorizonDays: 2 })),
-      ]);
+  const refreshAvailability = useCallback(
+    async (showId: string, silent = false) => {
+      if (!showId) {
+        setAvailability(null);
+        return;
+      }
+      if (!silent) setLoadingSeats(true);
+      try {
+        const data = await fetchShowAvailability(showId);
+        setAvailability(data);
+        if (!silent) {
+          addLog(
+            'info',
+            `Live seat map loaded: ${data.availableSeats}/${data.totalSeats} seats open.`
+          );
+        }
+      } catch (err) {
+        if (!silent) {
+          setAvailability(null);
+          addLog('warn', err instanceof Error ? err.message : 'Failed to load seat map.');
+        }
+      } finally {
+        if (!silent) setLoadingSeats(false);
+      }
+    },
+    [addLog]
+  );
 
-      setVenues(vList);
-      setMovies(mList);
-      setShows(sList);
-      setHorizonDays(win.visibilityHorizonDays ?? 2);
+  const runFullSync = useCallback(
+    async (options: { initial?: boolean; silent?: boolean } = {}) => {
+      const { initial = false, silent = false } = options;
+      if (!silent) setLoadingCatalog(true);
+      setCatalogError(null);
+      try {
+        const [vList, mList, sList, win] = await Promise.all([
+          fetchVenues(),
+          fetchActiveMovies(),
+          fetchShows(),
+          fetchScheduleWindow().catch(() => ({ visibilityHorizonDays: 2 })),
+        ]);
 
-      const saved = await loadSavedPreferences();
-      setPrefs((current) => {
-        const merged = { ...current, ...saved };
-        const validVenue = vList.some((v) => v.id === merged.venueId)
-          ? merged.venueId
-          : (vList.find((v) => v.shortCode === 'BSC')?.id ?? vList[0]?.id ?? '');
-        const validMovie = mList.some((m) => m.id === merged.movieId)
-          ? merged.movieId
-          : (mList[0]?.id ?? '');
-        return { ...merged, venueId: validVenue, movieId: validMovie };
-      });
+        setVenues(vList);
+        setMovies(mList);
+        setShows(sList);
+        setHorizonDays(win.visibilityHorizonDays ?? 2);
 
-      addLog('success', `Synced live catalog: ${vList.length} branches, ${mList.length} movies, ${sList.length} shows.`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to load live Star Cineplex catalog.';
-      setCatalogError(msg);
-      addLog('error', msg);
-    } finally {
-      setLoadingCatalog(false);
-    }
-  }, [addLog]);
+        if (initial && !hasHydratedPrefs.current) {
+          const saved = await loadSavedPreferences();
+          hasHydratedPrefs.current = true;
+          setPrefs((current) => {
+            const merged = { ...current, ...saved };
+            const validVenue = vList.some((v) => v.id === merged.venueId)
+              ? merged.venueId
+              : (vList.find((v) => v.shortCode === 'BSC')?.id ?? vList[0]?.id ?? '');
+            const validMovie = mList.some((m) => m.id === merged.movieId)
+              ? merged.movieId
+              : (mList[0]?.id ?? '');
+            return { ...merged, venueId: validVenue, movieId: validMovie };
+          });
+        } else {
+          setPrefs((current) => {
+            const validVenue = vList.some((v) => v.id === current.venueId)
+              ? current.venueId
+              : (vList.find((v) => v.shortCode === 'BSC')?.id ?? vList[0]?.id ?? '');
+            const validMovie = mList.some((m) => m.id === current.movieId)
+              ? current.movieId
+              : (mList[0]?.id ?? '');
+            if (validVenue === current.venueId && validMovie === current.movieId) {
+              return current;
+            }
+            return { ...current, venueId: validVenue, movieId: validMovie };
+          });
+        }
+
+        await Promise.all([
+          refreshAuth(),
+          prefsRef.current.showId
+            ? refreshAvailability(prefsRef.current.showId, silent)
+            : Promise.resolve(),
+        ]);
+
+        setAutoSyncCountdown(AUTO_SYNC_INTERVAL_SEC);
+        if (!silent) {
+          addLog(
+            'success',
+            `Synced live catalog: ${vList.length} branches, ${mList.length} movies, ${sList.length} shows.`
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to load live Star Cineplex catalog.';
+        setCatalogError(msg);
+        if (!silent) addLog('error', msg);
+      } finally {
+        if (!silent) setLoadingCatalog(false);
+      }
+    },
+    [addLog, refreshAuth, refreshAvailability]
+  );
 
   useEffect(() => {
-    void loadLiveCatalog();
-    void refreshAuth();
+    void loadSessionCredentials().then((c) => {
+      setLoginEmail(c.email);
+      setLoginPassword(c.password);
+    });
+    void runFullSync({ initial: true });
     void getSniperStatus().then((s) => setSniperActive(Boolean(s.active)));
-  }, [loadLiveCatalog, refreshAuth]);
+    void getScheduleStatus().then((s) => setScheduledTargetMs(s.targetEpochMs ?? null));
+  }, [runFullSync]);
 
-  // Group venues by city for clean optgroups
+  // 10-second Auto-Sync loop
+  useEffect(() => {
+    if (!prefs.autoSyncEnabled) return;
+    const tick = setInterval(() => {
+      setAutoSyncCountdown((prev) => {
+        if (prev <= 1) {
+          void runFullSync({ silent: true });
+          return AUTO_SYNC_INTERVAL_SEC;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => clearInterval(tick);
+  }, [prefs.autoSyncEnabled, runFullSync]);
+
+  // Listen for Turnstile Ready / Alert & Login Completed events
+  useEffect(() => {
+    if (!isExtensionContext()) return;
+    const listener = (message: { type?: string; message?: string }) => {
+      if (message?.type === 'LOGIN_TURNSTILE_READY') {
+        setTurnstileStatus('ready');
+        setTurnstileNotice(null);
+        addLog('success', 'Cloudflare Turnstile passed! Click Sign In on the page.');
+      } else if (message?.type === 'LOGIN_ALERT_TURNSTILE') {
+        const note =
+          message.message ??
+          'Cloudflare Turnstile needs manual verification — please solve it and click Sign In.';
+        setTurnstileStatus('needs_manual');
+        setTurnstileNotice(note);
+        playAlertChime('attention');
+        addLog('warn', note);
+      } else if (message?.type === 'LOGIN_COMPLETED') {
+        setTurnstileStatus('idle');
+        setTurnstileNotice(null);
+        setShowQuickLogin(false);
+        playAlertChime('success');
+        addLog('success', 'Login detected — auto-syncing session & live seats...');
+        void runFullSync({ silent: false });
+      }
+    };
+    chrome.runtime.onMessage.addListener(listener);
+    return () => chrome.runtime.onMessage.removeListener(listener);
+  }, [addLog, runFullSync]);
+
   const venuesByCity = useMemo(() => {
     const map = new Map<string, Venue[]>();
     for (const v of venues) {
@@ -190,12 +369,24 @@ export function App() {
     return Array.from(map.entries());
   }, [venues]);
 
+  const { nowShowingMovies, upcomingMovies } = useMemo(() => {
+    const nowShowing: Movie[] = [];
+    const upcoming: Movie[] = [];
+    for (const m of movies) {
+      if (m.isUpcoming && !m.isNowShowing) {
+        upcoming.push(m);
+      } else {
+        nowShowing.push(m);
+      }
+    }
+    return { nowShowingMovies: nowShowing, upcomingMovies: upcoming };
+  }, [movies]);
+
   const selectedMovie = useMemo(
     () => movies.find((m) => m.id === prefs.movieId) ?? null,
     [movies, prefs.movieId]
   );
 
-  // Filter shows by chosen movie & branch
   const showsForMovieAndBranch = useMemo(() => {
     return shows.filter(
       (s) =>
@@ -204,7 +395,6 @@ export function App() {
     );
   }, [shows, prefs.movieId, prefs.venueId]);
 
-  // Available dates for the selected movie + branch
   const availableDates = useMemo(() => {
     const counts = new Map<string, number>();
     for (const s of showsForMovieAndBranch) {
@@ -215,7 +405,6 @@ export function App() {
       .map(([date, count]) => ({ date, count }));
   }, [showsForMovieAndBranch]);
 
-  // Auto-select first valid date when availableDates change
   useEffect(() => {
     if (availableDates.length === 0) {
       if (prefs.date) setPrefs((p) => ({ ...p, date: '', showId: '', manualSeatIds: [] }));
@@ -226,14 +415,12 @@ export function App() {
     }
   }, [availableDates, prefs.date]);
 
-  // Shows for selected date
   const showsForDate = useMemo(() => {
     return showsForMovieAndBranch
-      .filter((s) => s.date === prefs.date)
+      .filter((s) => s.date === prefs.date && matchesTimeWindow(s.time, prefs.timeWindow))
       .sort((a, b) => a.time.localeCompare(b.time));
-  }, [showsForMovieAndBranch, prefs.date]);
+  }, [showsForMovieAndBranch, prefs.date, prefs.timeWindow]);
 
-  // Auto-select first bookable showtime when date changes
   useEffect(() => {
     if (showsForDate.length === 0) {
       if (prefs.showId) setPrefs((p) => ({ ...p, showId: '', manualSeatIds: [] }));
@@ -255,31 +442,6 @@ export function App() {
     [showsForDate, prefs.showId]
   );
 
-  // Fetch live seat availability whenever selectedShow changes
-  const refreshAvailability = useCallback(
-    async (showId: string) => {
-      if (!showId) {
-        setAvailability(null);
-        return;
-      }
-      setLoadingSeats(true);
-      try {
-        const data = await fetchShowAvailability(showId);
-        setAvailability(data);
-        addLog(
-          'info',
-          `Live seat map loaded: ${data.availableSeats}/${data.totalSeats} seats open.`
-        );
-      } catch (err) {
-        setAvailability(null);
-        addLog('warn', err instanceof Error ? err.message : 'Failed to load seat map.');
-      } finally {
-        setLoadingSeats(false);
-      }
-    },
-    [addLog]
-  );
-
   useEffect(() => {
     if (prefs.showId) {
       void refreshAvailability(prefs.showId);
@@ -288,7 +450,6 @@ export function App() {
     }
   }, [prefs.showId, refreshAvailability]);
 
-  // Compute real-time optimal seat preview
   const seatPreview = useMemo(() => {
     if (!availability || !selectedShow) return null;
     return selectOptimalSeats({
@@ -298,19 +459,26 @@ export function App() {
       category: prefs.category,
       zone: prefs.zone,
       manualSeatIds: prefs.manualSeatIds,
+      fallbackToAnyCategory: prefs.fallbackToAnyCategory,
     });
-  }, [availability, selectedShow, prefs.seatCount, prefs.category, prefs.zone, prefs.manualSeatIds]);
+  }, [
+    availability,
+    selectedShow,
+    prefs.seatCount,
+    prefs.category,
+    prefs.zone,
+    prefs.manualSeatIds,
+    prefs.fallbackToAnyCategory,
+  ]);
 
-  const phoneValid = isValidBdPhone(prefs.phone);
-  const maxBudgetPaisa = Math.round(prefs.maxBudgetBdt * 100);
-  const withinBudget = seatPreview ? isWithinBudget(seatPreview.totalPaisa, maxBudgetPaisa) : true;
+  const trimmedPhone = prefs.phone.trim();
+  const phoneValid = trimmedPhone === '' || isValidBdPhone(trimmedPhone);
   const canBookNow = Boolean(
     selectedShow &&
       isShowBookable(selectedShow) &&
       seatPreview &&
       seatPreview.seatIds.length > 0 &&
       phoneValid &&
-      withinBudget &&
       !bookingBusy
   );
 
@@ -324,21 +492,73 @@ export function App() {
     });
   };
 
+  const handleQuickLogin = async () => {
+    setQuickLoginBusy(true);
+    setTurnstileStatus('idle');
+    setTurnstileNotice(null);
+    addLog('info', 'Opening /login, filling email & password, monitoring Turnstile...');
+    try {
+      const res = await triggerQuickLogin({
+        email: loginEmail.trim(),
+        password: loginPassword,
+      });
+      if (!res.ok) {
+        addLog('error', res.error ?? 'Quick login failed.');
+      } else {
+        addLog('info', 'Credentials filled — checking Turnstile (sound alert in 8s if manual needed).');
+      }
+    } catch (err) {
+      addLog('error', err instanceof Error ? err.message : 'Quick login failed.');
+    } finally {
+      setQuickLoginBusy(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    setLogoutBusy(true);
+    addLog('info', 'Logging out of starcineplex.com...');
+    try {
+      const res = await triggerLogout();
+      if (res.ok) {
+        setAuthState('unauthenticated');
+        setAuthEmail(undefined);
+        setShowQuickLogin(true);
+        addLog('success', 'Logged out cleanly (session cookies cleared).');
+      } else {
+        addLog('error', res.error ?? 'Logout failed.');
+      }
+    } catch (err) {
+      addLog('error', err instanceof Error ? err.message : 'Logout failed.');
+    } finally {
+      setLogoutBusy(false);
+    }
+  };
+
   const handleInstantBook = async () => {
     if (!selectedShow || !seatPreview) return;
     setBookingBusy(true);
-    addLog('info', `Locking ${seatPreview.seatIds.join(', ')} (${formatBdt(seatPreview.totalPaisa)})...`);
+    addLog(
+      'info',
+      `Locking ${seatPreview.seatIds.join(', ')} (${formatBdt(seatPreview.totalPaisa)}) with 5x conflict retry...`
+    );
     try {
       const res = await triggerBooking({
         showId: selectedShow.id,
         seatIds: seatPreview.seatIds,
-        phone: prefs.phone.trim(),
+        phone: trimmedPhone,
         paymentMethod: prefs.paymentMethod,
-        maxBudgetPaisa,
         autoClickPay: prefs.autoClickPay,
+        retryOptions: {
+          count: prefs.seatCount,
+          category: prefs.category,
+          zone: prefs.zone,
+          fallbackToAnyCategory: prefs.fallbackToAnyCategory,
+          pricing: selectedShow.pricing,
+        },
       });
       if (res.ok && res.hold) {
         setActiveHold({ ...res.hold, totalPaisa: seatPreview.totalPaisa });
+        playAlertChime('success');
         addLog('success', `Seats locked! Teleported to /checkout (${res.hold.seatIds.join(', ')}).`);
       } else {
         addLog('error', res.error ?? 'Booking failed.');
@@ -375,15 +595,48 @@ export function App() {
       return;
     }
     if (!phoneValid) {
-      addLog('error', 'Enter a valid Bangladeshi phone number before starting Sniper.');
+      addLog('error', 'Phone number is invalid. Enter 01[3-9]XXXXXXXX or leave blank.');
       return;
     }
     const res = await startSniper(prefs);
     if (res.ok) {
       setSniperActive(true);
-      addLog('success', `Sniper active — polling every ${prefs.sniperIntervalSec}s.`);
+      addLog(
+        'success',
+        prefs.burstMode
+          ? 'Burst Sniper active — polling every 2s with 5x conflict retry!'
+          : `Sniper active — polling every ${prefs.sniperIntervalSec}s.`
+      );
     } else {
       addLog('error', res.error ?? 'Failed to start Sniper.');
+    }
+  };
+
+  const handleArmSchedule = async () => {
+    if (scheduledTargetMs) {
+      await cancelScheduledDrop();
+      setScheduledTargetMs(null);
+      addLog('warn', 'Scheduled drop cancelled.');
+      return;
+    }
+    if (!prefs.scheduledLaunchAt) {
+      addLog('error', 'Pick a target date & time to arm Scheduled Drop.');
+      return;
+    }
+    const targetMs = Date.parse(prefs.scheduledLaunchAt);
+    if (Number.isNaN(targetMs) || targetMs <= Date.now() + 3000) {
+      addLog('error', 'Scheduled launch time must be in the future.');
+      return;
+    }
+    const res = await scheduleDrop(targetMs, prefs);
+    if (res.ok && res.targetEpochMs) {
+      setScheduledTargetMs(res.targetEpochMs);
+      addLog(
+        'success',
+        `Drop scheduled for ${new Date(res.targetEpochMs).toLocaleString()} (pre-warms 30s early, 2s burst at launch).`
+      );
+    } else {
+      addLog('error', res.error ?? 'Could not schedule drop.');
     }
   };
 
@@ -406,48 +659,162 @@ export function App() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void loadLiveCatalog()}
-            disabled={loadingCatalog}
-            title="Refresh live branches, movies & showtimes"
-            className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-white disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
-            Sync
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setPrefs((p) => ({ ...p, autoSyncEnabled: !p.autoSyncEnabled }))}
+              aria-pressed={prefs.autoSyncEnabled}
+              title="Toggle 10-second automatic live sync"
+              className={`rounded-lg border px-2 py-1.5 font-mono text-[10px] font-semibold transition ${
+                prefs.autoSyncEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : 'border-zinc-800 bg-zinc-900 text-zinc-500 hover:text-zinc-300'
+              }`}
+            >
+              {prefs.autoSyncEnabled ? `Auto ${autoSyncCountdown}s` : 'Auto OFF'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void runFullSync({ silent: false })}
+              disabled={loadingCatalog}
+              title="Refresh live branches, movies, showtimes, seats & session"
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-white disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingCatalog ? 'animate-spin' : ''}`} />
+              Sync
+            </button>
+          </div>
         </div>
 
-        {/* Auth Session Bar */}
-        <div className="mt-2.5 flex items-center justify-between rounded-lg border border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5 text-[11px]">
-          <div className="flex items-center gap-2">
+        {/* Auth Bar — BOTH Go to Login Page AND Quick Login + Logout */}
+        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5 text-[11px]">
+          <div className="flex min-w-0 items-center gap-2">
             {authState === 'authenticated' ? (
               <>
-                <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
-                <span className="font-medium text-emerald-300">Session Active</span>
+                <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]" />
+                <span className="truncate font-medium text-emerald-300">
+                  {authEmail ? authEmail : 'Session Active'}
+                </span>
               </>
             ) : authState === 'checking' ? (
               <>
-                <Loader2 className="h-3 w-3 animate-spin text-amber-400" />
-                <span className="text-zinc-400">Checking starcineplex.com session...</span>
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-amber-400" />
+                <span className="text-zinc-400">Checking session...</span>
               </>
             ) : (
               <>
-                <span className="h-2 w-2 rounded-full bg-amber-400" />
+                <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400" />
                 <span className="text-amber-300">
-                  {isExtensionContext() ? 'Login Required' : 'Preview Mode (Live API)'}
+                  {isExtensionContext() ? 'Login Required' : 'Preview Mode'}
                 </span>
               </>
             )}
           </div>
-          <button
-            type="button"
-            onClick={openLoginTab}
-            className="inline-flex items-center gap-1 font-medium text-amber-400 hover:text-amber-300"
-          >
-            Open Login <ExternalLink className="h-3 w-3" />
-          </button>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={openLoginTab}
+              className="inline-flex items-center gap-1 text-zinc-300 hover:text-white"
+              title="Open starcineplex.com/login directly"
+            >
+              Go to Login <ExternalLink className="h-3 w-3" />
+            </button>
+            <span className="text-zinc-700">|</span>
+            <button
+              type="button"
+              onClick={() => setShowQuickLogin((v) => !v)}
+              className="inline-flex items-center gap-1 font-medium text-amber-400 hover:text-amber-300"
+            >
+              <KeyRound className="h-3 w-3" />
+              {showQuickLogin ? 'Hide Form' : 'Quick Login'}
+            </button>
+            {authState === 'authenticated' && (
+              <button
+                type="button"
+                disabled={logoutBusy}
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-950/60 px-2 py-0.5 font-medium text-rose-300 hover:bg-rose-900/70 disabled:opacity-50"
+              >
+                <LogOut className="h-3 w-3" />
+                Logout
+              </button>
+            )}
+          </div>
         </div>
+
+        {/* Collapsible Session-Only Quick Login Drawer */}
+        {showQuickLogin && (
+          <div className="mt-2.5 space-y-2 rounded-xl border border-amber-400/30 bg-zinc-900/95 p-3">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="font-semibold text-amber-300">Quick Login (Session-Only)</span>
+              <span className="text-[10px] text-zinc-400">Wiped when Chrome closes</span>
+            </div>
+            <div className="space-y-1.5">
+              <input
+                id="quick-login-email"
+                type="email"
+                placeholder="Star Cineplex Email"
+                value={loginEmail}
+                onChange={(e) => setLoginEmail(e.target.value)}
+                className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+              />
+              <div className="relative">
+                <input
+                  id="quick-login-password"
+                  type={showPassword ? 'text' : 'password'}
+                  placeholder="Password"
+                  value={loginPassword}
+                  onChange={(e) => setLoginPassword(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 py-1.5 pr-8 pl-2.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute top-1/2 right-2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200"
+                >
+                  {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={quickLoginBusy || !loginEmail.trim() || !loginPassword}
+                onClick={() => void handleQuickLogin()}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-bold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
+              >
+                {quickLoginBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <LogIn className="h-3.5 w-3.5" />
+                )}
+                Fill & Open Login
+              </button>
+              <button
+                type="button"
+                onClick={() => playAlertChime('attention')}
+                title="Test alert sound"
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-300 hover:text-white"
+              >
+                <Volume2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            {turnstileStatus === 'ready' && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2 text-[11px] text-emerald-300">
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span>Turnstile passed! Click Sign In on the page.</span>
+              </div>
+            )}
+            {turnstileNotice && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>{turnstileNotice}</span>
+              </div>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Main Scrollable Content */}
@@ -470,7 +837,7 @@ export function App() {
                     Seats Locked: {activeHold.seatIds.join(', ')}
                   </p>
                   <p className="font-mono text-[11px] text-emerald-400">
-                    Hold expires in {formatCountdown(activeHold.expiresAt, nowMs)}
+                    Hold expires in {formatCountdown(Date.parse(activeHold.expiresAt), nowMs)}
                   </p>
                 </div>
               </div>
@@ -496,7 +863,6 @@ export function App() {
             </span>
           </div>
 
-          {/* Branch Dropdown */}
           <div className="space-y-1">
             <label
               htmlFor="branch-select"
@@ -525,13 +891,12 @@ export function App() {
             </select>
           </div>
 
-          {/* Movie Dropdown */}
           <div className="space-y-1">
             <label
               htmlFor="movie-select"
               className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
             >
-              <Film className="h-3.5 w-3.5 text-amber-400" /> Movie
+              <Film className="h-3.5 w-3.5 text-amber-400" /> Movie (Now Showing & Upcoming)
             </label>
             <select
               id="movie-select"
@@ -542,12 +907,26 @@ export function App() {
               className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
             >
               {movies.length === 0 && <option value="">Loading movies...</option>}
-              {movies.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.title.en}
-                  {m.formats?.length ? ` (${m.formats.join('/')})` : ''}
-                </option>
-              ))}
+              {nowShowingMovies.length > 0 && (
+                <optgroup label="Now Showing">
+                  {nowShowingMovies.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.title.en}
+                      {m.formats?.length ? ` (${m.formats.join('/')})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {upcomingMovies.length > 0 && (
+                <optgroup label="Upcoming (Pre-Arm Drops)">
+                  {upcomingMovies.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      [Upcoming] {m.title.en}
+                      {m.formats?.length ? ` (${m.formats.join('/')})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
 
             {selectedMovie && (
@@ -565,6 +944,7 @@ export function App() {
                   </p>
                   <p className="mt-0.5 text-[11px] text-zinc-400">
                     {[
+                      selectedMovie.isUpcoming && !selectedMovie.isNowShowing ? 'Upcoming' : null,
                       selectedMovie.duration ? `${selectedMovie.duration}m` : null,
                       selectedMovie.language?.toUpperCase(),
                       selectedMovie.certificate,
@@ -577,15 +957,14 @@ export function App() {
             )}
           </div>
 
-          {/* Date Selector Pills */}
           <div className="space-y-1.5">
             <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
               <Calendar className="h-3.5 w-3.5 text-amber-400" /> Date
             </span>
             {availableDates.length === 0 ? (
               <p className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-400">
-                No scheduled dates for this movie & branch yet. Use <strong>Sniper Mode</strong> to
-                watch for release!
+                No showtimes published yet — arm <strong>Schedule Drop</strong> or{' '}
+                <strong>Burst Sniper</strong> below to catch them the instant they drop!
               </p>
             ) : (
               <div className="flex flex-wrap gap-1.5">
@@ -613,43 +992,68 @@ export function App() {
             )}
           </div>
 
-          {/* Showtime Dropdown + Chips */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="showtime-select"
-              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
-            >
-              <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
-            </label>
-            <select
-              id="showtime-select"
-              value={prefs.showId}
-              onChange={(e) =>
-                setPrefs((p) => ({
-                  ...p,
-                  showId: e.target.value,
-                  category: 'any',
-                  manualSeatIds: [],
-                }))
-              }
-              disabled={showsForDate.length === 0}
-              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20 disabled:opacity-50"
-            >
-              {showsForDate.length === 0 && <option value="">No showtimes on selected date</option>}
-              {showsForDate.map((s) => {
-                const open = isShowBookable(s);
-                const minPrice = s.priceRange?.minPaisa ?? s.pricing[0]?.price ?? 0;
-                return (
-                  <option key={s.id} value={s.id}>
-                    {formatShowTime12h(s.time)} · {s.format} · {s.availableSeats}/{s.totalSeats}{' '}
-                    open · from {formatBdt(minPrice)} {open ? '' : '[Closed]'}
-                  </option>
-                );
-              })}
-            </select>
+          {/* Time Window + Showtime */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-1 space-y-1">
+              <label htmlFor="time-window-select" className="text-xs font-medium text-zinc-300">
+                Time Slot
+              </label>
+              <select
+                id="time-window-select"
+                value={prefs.timeWindow}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    timeWindow: e.target.value as TimeWindow,
+                    showId: '',
+                    manualSeatIds: [],
+                  }))
+                }
+                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
+              >
+                <option value="any">Any</option>
+                <option value="morning">Morning</option>
+                <option value="afternoon">Afternoon</option>
+                <option value="evening">Evening</option>
+              </select>
+            </div>
+
+            <div className="col-span-2 space-y-1">
+              <label
+                htmlFor="showtime-select"
+                className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+              >
+                <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
+              </label>
+              <select
+                id="showtime-select"
+                value={prefs.showId}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    showId: e.target.value,
+                    category: 'any',
+                    manualSeatIds: [],
+                  }))
+                }
+                disabled={showsForDate.length === 0}
+                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 disabled:opacity-50"
+              >
+                {showsForDate.length === 0 && <option value="">Waiting for drop...</option>}
+                {showsForDate.map((s) => {
+                  const open = isShowBookable(s);
+                  const minPrice = s.priceRange?.minPaisa ?? s.pricing[0]?.price ?? 0;
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {formatShowTime12h(s.time)} · {s.format} · {s.availableSeats}/{s.totalSeats}{' '}
+                      · {formatBdt(minPrice)} {open ? '' : '[Closed]'}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
           </div>
 
-          {/* Seat Category / Type Dropdown (Live from selectedShow.pricing) */}
           <div className="space-y-1">
             <label
               htmlFor="category-select"
@@ -676,7 +1080,7 @@ export function App() {
           </div>
         </section>
 
-        {/* Section 2: Seat Strategy & Interactive Mini Seat Map */}
+        {/* Section 2: Seat Strategy & Upgraded Mini Seat Map */}
         <section className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5">
           <div className="flex items-center justify-between">
             <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
@@ -728,12 +1132,30 @@ export function App() {
             </div>
           </div>
 
-          {/* Real-time Smart Pick Preview */}
+          <label className="flex items-center justify-between rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-300">
+            <span>Auto-fallback to any open seat if preferred type is full</span>
+            <input
+              id="fallback-any-cat"
+              type="checkbox"
+              checked={prefs.fallbackToAnyCategory}
+              onChange={(e) =>
+                setPrefs((p) => ({ ...p, fallbackToAnyCategory: e.target.checked }))
+              }
+              className="h-3.5 w-3.5 accent-amber-400"
+            />
+          </label>
+
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs">
             {seatPreview ? (
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="font-semibold text-emerald-300">
+                  <p
+                    className={`font-semibold ${
+                      seatPreview.strategy === 'category-fallback'
+                        ? 'text-amber-300'
+                        : 'text-emerald-300'
+                    }`}
+                  >
                     Target: {seatPreview.seatIds.join(', ')}
                   </p>
                   <p className="truncate text-[11px] text-zinc-400">{seatPreview.reason}</p>
@@ -745,13 +1167,12 @@ export function App() {
             ) : (
               <p className="text-[11px] text-zinc-400">
                 {selectedShow
-                  ? 'No matching seats currently open — use Sniper Mode to auto-lock when freed.'
-                  : 'Choose a showtime above to preview optimal seats.'}
+                  ? 'No matching seats currently open — use Burst Sniper to auto-lock when freed.'
+                  : 'Choose a showtime above (or arm Schedule Drop for upcoming movies).'}
               </p>
             )}
           </div>
 
-          {/* Toggle Live Mini Seat Map */}
           <button
             type="button"
             onClick={() => setShowSeatMap((v) => !v)}
@@ -781,13 +1202,72 @@ export function App() {
           )}
         </section>
 
-        {/* Section 3: Checkout & Security Guardrails */}
+        {/* Section 3: Scheduled Drop & High-Traffic Burst Mode */}
+        <section className="space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/60 p-3.5">
+          <div className="flex items-center justify-between">
+            <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-amber-300 uppercase">
+              <Timer className="h-3.5 w-3.5 text-amber-400" /> 3. Schedule Drop (High-Traffic)
+            </h2>
+            <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
+              <Flame className="h-3 w-3" /> 5x 409 Retry
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              id="schedule-launch-input"
+              type="datetime-local"
+              step="1"
+              value={prefs.scheduledLaunchAt}
+              onChange={(e) => setPrefs((p) => ({ ...p, scheduledLaunchAt: e.target.value }))}
+              disabled={Boolean(scheduledTargetMs)}
+              className="min-w-0 flex-1 rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-amber-400 disabled:opacity-60"
+            />
+            <button
+              type="button"
+              onClick={() => void handleArmSchedule()}
+              className={`shrink-0 rounded-xl px-3 py-2 text-xs font-bold transition ${
+                scheduledTargetMs
+                  ? 'border border-rose-500/50 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30'
+                  : 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
+              }`}
+            >
+              {scheduledTargetMs ? 'Cancel' : 'Arm Drop'}
+            </button>
+          </div>
+
+          {scheduledTargetMs && (
+            <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs">
+              <span className="font-medium text-amber-200">Drop armed (pre-warms 30s early)</span>
+              <span className="font-mono font-bold text-amber-300">
+                {formatCountdown(scheduledTargetMs, nowMs)}
+              </span>
+            </div>
+          )}
+
+          <label className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] text-zinc-300">
+            <div>
+              <p className="font-medium text-zinc-200">High-Traffic Burst Mode (2s Poll)</p>
+              <p className="text-[10px] text-zinc-400">
+                Rapid 2s API polling + instant 409 seat-steal fallback for blockbuster drops
+              </p>
+            </div>
+            <input
+              id="burst-mode-toggle"
+              type="checkbox"
+              checked={prefs.burstMode}
+              onChange={(e) => setPrefs((p) => ({ ...p, burstMode: e.target.checked }))}
+              className="h-4 w-4 accent-amber-400"
+            />
+          </label>
+        </section>
+
+        {/* Section 4: Checkout Preferences (No Max Budget) */}
         <section className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5">
           <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> 3. Checkout & Safety
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> 4. Checkout Preferences
           </h2>
 
-          {/* Payment Method Radio Cards */}
           <div className="grid grid-cols-2 gap-2">
             {(
               [
@@ -829,64 +1309,29 @@ export function App() {
             })}
           </div>
 
-          {/* Phone & Max Budget */}
-          <div className="grid grid-cols-2 gap-2.5">
-            <div className="space-y-1">
-              <label htmlFor="checkout-phone" className="text-xs font-medium text-zinc-300">
-                SMS Phone (BD)
-              </label>
-              <input
-                id="checkout-phone"
-                type="tel"
-                placeholder="017XXXXXXXX"
-                value={prefs.phone}
-                onChange={(e) => setPrefs((p) => ({ ...p, phone: e.target.value }))}
-                className={`w-full rounded-xl border bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none transition ${
-                  prefs.phone && !phoneValid
-                    ? 'border-rose-500 focus:ring-2 focus:ring-rose-500/20'
-                    : 'border-zinc-700/80 focus:border-amber-400'
-                }`}
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="max-budget" className="text-xs font-medium text-zinc-300">
-                Max Budget (৳)
-              </label>
-              <input
-                id="max-budget"
-                type="number"
-                min={100}
-                step={100}
-                value={prefs.maxBudgetBdt}
-                onChange={(e) =>
-                  setPrefs((p) => ({
-                    ...p,
-                    maxBudgetBdt: Math.max(0, Number.parseInt(e.target.value || '0', 10)),
-                  }))
-                }
-                className={`w-full rounded-xl border bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none ${
-                  !withinBudget
-                    ? 'border-rose-500 text-rose-300'
-                    : 'border-zinc-700/80 focus:border-amber-400'
-                }`}
-              />
-            </div>
+          <div className="space-y-1">
+            <label htmlFor="checkout-phone" className="text-xs font-medium text-zinc-300">
+              SMS Phone <span className="text-[10px] text-zinc-500">(Optional)</span>
+            </label>
+            <input
+              id="checkout-phone"
+              type="tel"
+              placeholder="017XXXXXXXX (leave blank to use account default)"
+              value={prefs.phone}
+              onChange={(e) => setPrefs((p) => ({ ...p, phone: e.target.value }))}
+              className={`w-full rounded-xl border bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none transition ${
+                trimmedPhone && !phoneValid
+                  ? 'border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                  : 'border-zinc-700/80 focus:border-amber-400'
+              }`}
+            />
           </div>
 
-          {!withinBudget && seatPreview && (
-            <p className="text-[11px] text-rose-400">
-              Selected seats ({formatBdt(seatPreview.totalPaisa)}) exceed your ৳{prefs.maxBudgetBdt}{' '}
-              safety cap.
-            </p>
-          )}
-
-          {/* Auto-click Pay Toggle + Sniper Interval */}
           <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2">
             <div>
               <p className="text-xs font-medium text-zinc-200">Auto-click Pay on /checkout</p>
               <p className="text-[10px] text-zinc-400">
-                Jumps straight to Bangla QR / SSLCommerz if within budget
+                Jumps straight to Bangla QR / SSLCommerz after locking seats
               </p>
             </div>
             <input
@@ -968,7 +1413,7 @@ export function App() {
             }`}
           >
             <Radar className={`h-4 w-4 ${sniperActive ? 'animate-pulse text-rose-400' : ''}`} />
-            {sniperActive ? 'Stop' : 'Sniper'}
+            {sniperActive ? 'Stop' : prefs.burstMode ? 'Burst' : 'Sniper'}
           </button>
         </div>
       </footer>
