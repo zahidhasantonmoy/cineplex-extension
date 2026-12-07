@@ -91,12 +91,25 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await sidepanel.getByRole('button', { name: /Clear manual \(1\)/i }).click();
     await expect(sidepanel.getByRole('button', { name: /Clear manual/i })).toHaveCount(0);
 
-    // 4b. Verify Auto-Sync (10s), BOTH Go to Login + Quick Login, and Schedule Drop controls
+    // 4b. Verify Auto-Sync (10s), BOTH Go to Login + Quick Login, Format selector, Schedule presets & sequential steps (1..6)
     await expect(sidepanel.getByRole('button', { name: /Auto \d+s/i })).toBeVisible();
     await expect(sidepanel.getByRole('button', { name: /Go to Login/i })).toBeVisible();
+    await expect(sidepanel.locator('#format-select')).toBeVisible();
     await expect(sidepanel.locator('#schedule-launch-input')).toBeVisible();
     await expect(sidepanel.locator('#time-window-select')).toBeVisible();
     await expect(sidepanel.locator('#max-budget')).toHaveCount(0);
+
+    // Verify quick preset populates schedule input
+    await sidepanel.getByRole('button', { name: /\+5 min/i }).click();
+    await expect(sidepanel.locator('#schedule-launch-input')).not.toHaveValue('');
+
+    // Verify 6-step sequential DOM order with Payment Handoff (Step 6) at the very bottom
+    const stepOrder = await sidepanel.evaluate(() =>
+      Array.from(document.querySelectorAll('[data-step]')).map((el) =>
+        el.getAttribute('data-step')
+      )
+    );
+    expect(stepOrder).toEqual(['1', '2', '3', '4', '5', '6']);
 
     // 5. Verify Checkout form validation (phone is OPTIONAL; no Max Budget)
     const phoneInput = sidepanel.locator('#checkout-phone');
@@ -118,21 +131,25 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await autoPayCheckbox.uncheck();
     await expect(autoPayCheckbox).not.toBeChecked();
 
-    // 6. Test REAL Service Worker START_SNIPER (Burst) -> STOP_SNIPER
-    const burstBtn = sidepanel.getByRole('button', { name: /^(Burst|Sniper)$/i });
-    await burstBtn.click();
-    const stopBtn = sidepanel.getByRole('button', { name: /^Stop$/i });
+    // 6. Test REAL Service Worker START_SNIPER (Burst / Watch) -> STOP_SNIPER + Awake ON indicator
+    const startBtn = sidepanel.getByRole('button', {
+      name: /^(Burst|Watch|Sniper|Watch & Auto-Book Drop.*)$/i,
+    });
+    await startBtn.click();
+    await expect(sidepanel.getByText(/Awake ON/i)).toBeVisible({ timeout: 5_000 });
+    const stopBtn = sidepanel.getByRole('button', { name: /^Stop/i });
     await expect(stopBtn).toBeVisible({ timeout: 5_000 });
     await stopBtn.click();
-    await expect(sidepanel.getByRole('button', { name: /^(Burst|Sniper)$/i })).toBeVisible({
-      timeout: 5_000,
-    });
+    await expect(sidepanel.getByText(/Awake ON/i)).toHaveCount(0);
 
-    // 7. Test REAL Quick Login form fill on https://starcineplex.com/login (verifies BOTH email & password stick!)
+    // 7. Test REAL Quick Login Save + form fill on https://starcineplex.com/login
     await sidepanel.getByRole('button', { name: /Quick Login/i }).click();
     await sidepanel.locator('#quick-login-email').fill('test.autobooker@example.com');
     await sidepanel.locator('#quick-login-password').fill('TestPass123!');
-    await sidepanel.getByRole('button', { name: /Fill & Open Login/i }).click();
+    await sidepanel.locator('#remember-creds').check();
+    await sidepanel.getByRole('button', { name: /^Save$/i }).click();
+    await expect(sidepanel.getByRole('button', { name: /^Saved$/i })).toBeVisible();
+    await sidepanel.getByRole('button', { name: /Fill & Auto Sign In/i }).click();
 
     await expect
       .poll(() => context.pages().some((p) => p.url().includes('starcineplex.com/login')), {
@@ -147,17 +164,20 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     );
     await expect(loginPage.locator('input[name="password"]')).toHaveValue('TestPass123!');
 
+    // Clear saved test credentials
+    await sidepanel.getByRole('button', { name: /Clear saved credentials/i }).click();
+
     // Also verify CHECK_AUTH bridge responds cleanly
     const authResponse = await sidepanel.evaluate(async () => {
       return await chrome.runtime.sendMessage({ type: 'CHECK_AUTH' });
     });
     expect(authResponse).toMatchObject({ ok: true, authenticated: false });
 
-    // 8. Verify Activity Log recorded live sync & sniper events
+    // 8. Verify Activity Log recorded live sync & drop watcher events
     await sidepanel.getByRole('button', { name: /Activity Log/i }).click();
     await expect(sidepanel.getByText(/Synced live catalog:/i)).toBeVisible();
-    await expect(sidepanel.getByText(/Burst Sniper active|Sniper active/i)).toBeVisible();
-    await expect(sidepanel.getByText(/Sniper polling stopped/i)).toBeVisible();
+    await expect(sidepanel.getByText(/Drop Watcher active/i)).toBeVisible();
+    await expect(sidepanel.getByText(/Drop Watcher \/ Sniper stopped/i)).toBeVisible();
 
     // 9. Verify zero console / page errors and zero horizontal overflow
     const overflow = await sidepanel.evaluate(

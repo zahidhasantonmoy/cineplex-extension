@@ -242,9 +242,10 @@ async function fillLoginFormAndMonitorTurnstile(payload: {
   }
 
   // Passive read-only monitor for Turnstile (NEVER touches/clicks/bypasses Turnstile).
-  // Polls every 500ms: notifies READY immediately when token appears; alerts after 8s if still empty.
+  // Polls every 500ms: once Turnstile passes naturally, auto-clicks Sign In; alerts after 8s if manual needed.
   const startTime = Date.now();
   let alerted = false;
+  let autoSubmitted = false;
   const turnstilePoll = setInterval(() => {
     if (!window.location.pathname.startsWith('/login')) {
       clearInterval(turnstilePoll);
@@ -254,6 +255,19 @@ async function fillLoginFormAndMonitorTurnstile(payload: {
     if (hasTurnstileToken()) {
       clearInterval(turnstilePoll);
       void chrome.runtime.sendMessage({ type: 'LOGIN_TURNSTILE_READY' }).catch(() => {});
+
+      if (!autoSubmitted) {
+        autoSubmitted = true;
+        applyCredentials();
+        setTimeout(() => {
+          const submitBtn =
+            form?.querySelector<HTMLButtonElement>('button[type="submit"]') ??
+            document.querySelector<HTMLButtonElement>('form button[type="submit"]');
+          if (submitBtn && !submitBtn.disabled) {
+            submitBtn.click();
+          }
+        }, 250);
+      }
       return;
     }
 
@@ -264,7 +278,7 @@ async function fillLoginFormAndMonitorTurnstile(payload: {
         .sendMessage({
           type: 'LOGIN_ALERT_TURNSTILE',
           message:
-            'Cloudflare Turnstile needs manual verification — please solve it and click Sign In.',
+            'Cloudflare Turnstile needs manual verification — solve it and Sign In will auto-submit.',
         })
         .catch(() => {});
     }
@@ -275,6 +289,93 @@ async function fillLoginFormAndMonitorTurnstile(payload: {
   }, 500);
 
   return { ok: true };
+}
+
+async function monitorBanglaQrOnReturnPage(): Promise<void> {
+  if (!window.location.pathname.startsWith('/payment/return')) return;
+  const params = new URLSearchParams(window.location.search);
+  const txnId = params.get('txnId');
+  const channel = params.get('channel');
+  if (!txnId || channel !== 'banglaqr') return;
+
+  const auth = await getBearerToken();
+  if (!auth) return;
+
+  const fetchQrStatus = async () => {
+    const res = await fetch(`${API_BASE}/ticketing/api/payments/banglaqr/${encodeURIComponent(txnId)}`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      qrPayload?: string;
+      amountPaisa?: number;
+      payByUtc?: string;
+      status?: string;
+    };
+  };
+
+  let lockTicketId: string | undefined;
+  try {
+    const rawCheckout = sessionStorage.getItem('tenant-direct-checkout');
+    if (rawCheckout) {
+      lockTicketId = (JSON.parse(rawCheckout) as { lockTicketId?: string }).lockTicketId;
+    }
+  } catch {
+    // ignore
+  }
+
+  const initial = await fetchQrStatus().catch(() => null);
+  if (initial?.qrPayload) {
+    void chrome.runtime
+      .sendMessage({
+        type: 'PAYMENT_HANDOFF_READY',
+        payload: {
+          channel: 'banglaqr',
+          url: window.location.href,
+          txnId,
+          lockTicketId,
+          qrPayload: initial.qrPayload,
+          amountPaisa: initial.amountPaisa,
+          expiresAt: initial.payByUtc,
+          status: initial.status ?? 'Pending',
+          updatedAt: Date.now(),
+        },
+      })
+      .catch(() => {});
+  }
+
+  let lastStatus = initial?.status ?? 'Pending';
+  let polls = 0;
+  const pollTimer = setInterval(() => {
+    polls += 1;
+    if (!window.location.pathname.startsWith('/payment/return') || polls > 240) {
+      clearInterval(pollTimer);
+      return;
+    }
+    void fetchQrStatus()
+      .then((data) => {
+        if (!data) return;
+        const nextStatus = data.status ?? lastStatus;
+        if (nextStatus !== lastStatus) {
+          lastStatus = nextStatus;
+          void chrome.runtime
+            .sendMessage({
+              type: 'PAYMENT_STATUS_UPDATE',
+              payload: { txnId, status: nextStatus },
+            })
+            .catch(() => {});
+        }
+        if (nextStatus === 'Settled' || nextStatus === 'Failed' || nextStatus === 'Expired') {
+          clearInterval(pollTimer);
+        }
+      })
+      .catch(() => {});
+  }, 3000);
 }
 
 function checkPendingCheckoutOnLoad(): void {
@@ -514,6 +615,62 @@ async function releaseHold(payload: {
   return { ok: true };
 }
 
+async function switchBanglaQrToCard(payload: {
+  txnId: string;
+  lockTicketId?: string;
+  phone?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  const auth = await getBearerToken();
+  if (!auth) {
+    return { ok: false, error: 'Not authenticated.' };
+  }
+
+  let ticketId = payload.lockTicketId;
+  if (!ticketId) {
+    try {
+      const raw = sessionStorage.getItem('tenant-direct-checkout');
+      if (raw) {
+        ticketId = (JSON.parse(raw) as { lockTicketId?: string }).lockTicketId;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const qs = new URLSearchParams({ keepHold: 'true' });
+  if (ticketId) qs.set('lockTicketId', ticketId);
+
+  const res = await fetch(
+    `${API_BASE}/ticketing/api/payments/banglaqr/${encodeURIComponent(payload.txnId)}/switch?${qs.toString()}`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        Authorization: `Bearer ${auth.token}`,
+        Accept: 'application/json',
+      },
+    }
+  );
+
+  if (!res.ok) {
+    return { ok: false, error: `Switch to Card failed (${res.status}).` };
+  }
+
+  const pendingConfig: PendingCheckoutConfig = {
+    phone: (payload.phone ?? '').trim(),
+    paymentMethod: 'sslcommerz',
+    autoClickPay: true,
+    createdAt: Date.now(),
+  };
+  sessionStorage.setItem(AUTO_CHECKOUT_KEY, JSON.stringify(pendingConfig));
+
+  setTimeout(() => {
+    window.location.href = `${SITE_BASE}/checkout?lang=en`;
+  }, 80);
+
+  return { ok: true };
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
     return false;
@@ -572,7 +729,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === 'SWITCH_QR_TO_CARD') {
+    void switchBanglaQrToCard(message.payload)
+      .catch((err) => ({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Switch to Card failed',
+      }))
+      .then(sendResponse);
+    return true;
+  }
+
   return false;
 });
 
 checkPendingCheckoutOnLoad();
+void monitorBanglaQrOnReturnPage();

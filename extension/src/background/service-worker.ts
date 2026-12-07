@@ -1,14 +1,12 @@
-import {
-  fetchShowAvailability,
-  fetchShows,
-  isShowBookable,
-  matchesTimeWindow,
-} from '../lib/api';
+import { fetchShowAvailability, fetchShows } from '../lib/api';
 import { selectOptimalSeats } from '../lib/seatSelector';
+import { findBestShowtimeCascade } from '../lib/showMatcher';
 import {
   SITE_BASE,
   type BookingExecutionResponse,
   type BookingPreferences,
+  type PaymentHandoffState,
+  type SniperTelemetry,
 } from '../lib/types';
 import { isTrustedExtensionSender } from '../lib/validators';
 
@@ -17,7 +15,9 @@ const PREWARM_ALARM_NAME = 'sc_drop_prewarm';
 const LAUNCH_ALARM_NAME = 'sc_drop_launch';
 
 const SNIPER_STATE_KEY = 'sc_sniper_active_prefs';
+const SNIPER_TELEMETRY_KEY = 'sc_sniper_telemetry';
 const SCHEDULE_STATE_KEY = 'sc_scheduled_drop';
+const PAYMENT_HANDOFF_KEY = 'sc_payment_handoff';
 
 const loginWatchTabs = new Set<number>();
 let burstTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -122,16 +122,47 @@ function clearBurstTimer(): void {
   }
 }
 
+async function publishTelemetry(telemetry: SniperTelemetry): Promise<void> {
+  await chrome.storage.session.set({ [SNIPER_TELEMETRY_KEY]: telemetry });
+  void chrome.runtime.sendMessage({ type: 'SNIPER_TELEMETRY', payload: telemetry }).catch(() => {});
+}
+
+async function syncKeepAwake(): Promise<void> {
+  if (!chrome.power) return;
+  try {
+    const res = await chrome.storage.session.get([SNIPER_STATE_KEY, SCHEDULE_STATE_KEY]);
+    const shouldStayAwake = Boolean(res[SNIPER_STATE_KEY] || res[SCHEDULE_STATE_KEY]);
+    if (shouldStayAwake) {
+      chrome.power.requestKeepAwake('system');
+    } else {
+      chrome.power.releaseKeepAwake();
+    }
+  } catch {
+    // Ignore power API errors in environments without power permission
+  }
+}
+
 async function stopSniper(): Promise<void> {
   clearBurstTimer();
   await chrome.alarms.clear(SNIPER_ALARM_NAME);
   await chrome.storage.session.remove(SNIPER_STATE_KEY);
+  await syncKeepAwake();
+  const existing = (await chrome.storage.session.get(SNIPER_TELEMETRY_KEY))[
+    SNIPER_TELEMETRY_KEY
+  ] as SniperTelemetry | undefined;
+  await publishTelemetry({
+    active: false,
+    pollCount: existing?.pollCount ?? 0,
+    lastCheckedAt: existing?.lastCheckedAt,
+    lastStatus: 'Stopped',
+  });
 }
 
 async function cancelSchedule(): Promise<void> {
   await chrome.alarms.clear(PREWARM_ALARM_NAME);
   await chrome.alarms.clear(LAUNCH_ALARM_NAME);
   await chrome.storage.session.remove(SCHEDULE_STATE_KEY);
+  await syncKeepAwake();
 }
 
 async function runSniperTick(): Promise<void> {
@@ -139,29 +170,38 @@ async function runSniperTick(): Promise<void> {
   sniperRunningTick = true;
 
   try {
-    const stored = await chrome.storage.session.get(SNIPER_STATE_KEY);
+    const stored = await chrome.storage.session.get([SNIPER_STATE_KEY, SNIPER_TELEMETRY_KEY]);
     const prefs = stored[SNIPER_STATE_KEY] as BookingPreferences | undefined;
+    const prevTelemetry = stored[SNIPER_TELEMETRY_KEY] as SniperTelemetry | undefined;
+
     if (!prefs) {
       await stopSniper();
       return;
     }
 
+    const nextCount = (prevTelemetry?.pollCount ?? 0) + 1;
+    const checkedAt = new Date().toLocaleTimeString('en-US', { hour12: false });
+
+    // Fetch all shows for the movie (across primary & backup branches)
     const shows = await fetchShows({
       movieId: prefs.movieId || undefined,
-      venueId: prefs.venueId || undefined,
     });
 
-    const matchingShow = prefs.showId
-      ? shows.find((s) => s.id === prefs.showId && isShowBookable(s))
-      : shows.find(
-          (s) =>
-            (!prefs.date || s.date === prefs.date) &&
-            matchesTimeWindow(s.time, prefs.timeWindow ?? 'any') &&
-            isShowBookable(s) &&
-            s.availableSeats >= prefs.seatCount
-        );
+    const match = findBestShowtimeCascade({
+      shows,
+      movieId: prefs.movieId,
+      primaryVenueId: prefs.venueId,
+      backupVenueIds: prefs.backupVenueIds ?? [],
+      preferredShowId: prefs.showId || undefined,
+      preferredDate: prefs.date || undefined,
+      preferredTimeWindow: prefs.timeWindow ?? 'any',
+      preferredFormat: prefs.preferredFormat ?? 'any',
+      minSeats: prefs.seatCount,
+      cascadeFallback: prefs.cascadeFallback ?? true,
+    });
 
-    if (matchingShow) {
+    if (match) {
+      const matchingShow = match.show;
       const availability = await fetchShowAvailability(matchingShow.id);
       const selection = selectOptimalSeats({
         seats: availability.seats,
@@ -174,6 +214,13 @@ async function runSniperTick(): Promise<void> {
       });
 
       if (selection) {
+        await publishTelemetry({
+          active: true,
+          pollCount: nextCount,
+          lastCheckedAt: checkedAt,
+          lastStatus: `Found ${selection.seatIds.join(', ')} — locking...`,
+        });
+
         const res = await sendToCineplexTab<BookingExecutionResponse>({
           type: 'EXECUTE_BOOKING',
           payload: {
@@ -196,30 +243,35 @@ async function runSniperTick(): Promise<void> {
           await stopSniper();
           notifyUser(
             'Seats Locked! Complete Payment',
-            `Locked ${(res.hold?.seatIds ?? selection.seatIds).join(', ')} — redirected to checkout.`
+            `Locked ${(res.hold?.seatIds ?? selection.seatIds).join(', ')} (${match.reason}).`
           );
           return;
         }
       }
     }
 
-    // If Burst Mode is enabled (2s high-traffic polling), schedule next rapid tick
-    if (prefs.burstMode) {
-      clearBurstTimer();
-      const jitter = Math.floor(Math.random() * 400);
-      burstTimerId = setTimeout(() => {
-        void runSniperTick();
-      }, 2000 + jitter);
-    }
+    await publishTelemetry({
+      active: true,
+      pollCount: nextCount,
+      lastCheckedAt: checkedAt,
+      lastStatus: match ? 'Show open, waiting for seats...' : 'Waiting for showtime drop...',
+    });
+
+    // Poll every 2s in Burst Mode or every 10s in standard Upcoming Watch mode
+    clearBurstTimer();
+    const baseMs = prefs.burstMode ? 2000 : 10_000;
+    const jitter = Math.floor(Math.random() * 400);
+    burstTimerId = setTimeout(() => {
+      void runSniperTick();
+    }, baseMs + jitter);
   } catch {
-    // Keep polling on transient 429/5xx network errors during blockbuster drops
     const stored = await chrome.storage.session.get(SNIPER_STATE_KEY);
     const prefs = stored[SNIPER_STATE_KEY] as BookingPreferences | undefined;
-    if (prefs?.burstMode) {
+    if (prefs) {
       clearBurstTimer();
       burstTimerId = setTimeout(() => {
         void runSniperTick();
-      }, 2500);
+      }, prefs.burstMode ? 2500 : 10_000);
     }
   } finally {
     sniperRunningTick = false;
@@ -228,11 +280,16 @@ async function runSniperTick(): Promise<void> {
 
 async function activateSniper(prefs: BookingPreferences): Promise<void> {
   await chrome.storage.session.set({ [SNIPER_STATE_KEY]: prefs });
-  // Keep-alive alarm (Chrome enforces minimum ~30s for alarms, while burstMode polls every 2s in-memory)
-  const periodInMinutes = Math.max(0.5, (prefs.sniperIntervalSec || 15) / 60);
+  await syncKeepAwake();
+  await publishTelemetry({
+    active: true,
+    pollCount: 0,
+    lastCheckedAt: new Date().toLocaleTimeString('en-US', { hour12: false }),
+    lastStatus: 'Armed — scanning...',
+  });
   await chrome.alarms.create(SNIPER_ALARM_NAME, {
     delayInMinutes: 0.5,
-    periodInMinutes,
+    periodInMinutes: 0.5,
   });
   void runSniperTick();
 }
@@ -244,7 +301,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 
   if (alarm.name === PREWARM_ALARM_NAME) {
-    // Pre-warm auth token 30s before scheduled drop so 0ms is wasted at T-0
     void sendToCineplexTab({ type: 'CHECK_AUTH' }).catch(() => {});
     notifyUser('Drop Launching in 30s', 'Session pre-warmed — Burst Sniper armed!');
     return;
@@ -261,17 +317,35 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-// Detect post-login navigation away from /login and notify Side Panel to auto-sync
+// Watch tabs for:
+// 1. Post-login navigation away from /login -> auto-sync Side Panel
+// 2. Redirect to https://pay.sslcommerz.com/... -> capture Payment Link in Side Panel
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  if (!loginWatchTabs.has(tabId)) return;
   const url = changeInfo.url ?? tab.url ?? '';
-  if (
-    changeInfo.status === 'complete' &&
-    url.startsWith(`${SITE_BASE}/`) &&
-    !url.startsWith(`${SITE_BASE}/login`)
-  ) {
-    loginWatchTabs.delete(tabId);
-    void chrome.runtime.sendMessage({ type: 'LOGIN_COMPLETED' }).catch(() => {});
+
+  if (loginWatchTabs.has(tabId)) {
+    if (
+      changeInfo.status === 'complete' &&
+      url.startsWith(`${SITE_BASE}/`) &&
+      !url.startsWith(`${SITE_BASE}/login`)
+    ) {
+      loginWatchTabs.delete(tabId);
+      void chrome.runtime.sendMessage({ type: 'LOGIN_COMPLETED' }).catch(() => {});
+    }
+  }
+
+  if (url.startsWith('https://pay.sslcommerz.com/')) {
+    const handoff: PaymentHandoffState = {
+      channel: 'sslcommerz',
+      url,
+      tabId,
+      expiresAt: new Date(Date.now() + 3 * 60_000).toISOString(),
+      status: 'Pending',
+      updatedAt: Date.now(),
+    };
+    void chrome.storage.session.set({ [PAYMENT_HANDOFF_KEY]: handoff });
+    void chrome.runtime.sendMessage({ type: 'PAYMENT_HANDOFF_READY', payload: handoff }).catch(() => {});
+    notifyUser('SSLCommerz Payment Ready!', 'Link captured in Side Panel — complete within 3 minutes.');
   }
 });
 
@@ -283,7 +357,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (
     message?.type === 'CHECK_AUTH' ||
     message?.type === 'EXECUTE_BOOKING' ||
-    message?.type === 'RELEASE_HOLD'
+    message?.type === 'RELEASE_HOLD' ||
+    message?.type === 'SWITCH_QR_TO_CARD'
   ) {
     void sendToCineplexTab(message)
       .then((res) => sendResponse(res))
@@ -343,8 +418,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === 'GET_SNIPER_STATUS') {
     void chrome.storage.session
-      .get(SNIPER_STATE_KEY)
-      .then((res) => sendResponse({ ok: true, active: Boolean(res[SNIPER_STATE_KEY]) }))
+      .get([SNIPER_STATE_KEY, SNIPER_TELEMETRY_KEY])
+      .then((res) => {
+        const active = Boolean(res[SNIPER_STATE_KEY]);
+        const telemetry = (res[SNIPER_TELEMETRY_KEY] as SniperTelemetry | undefined) ?? {
+          active,
+          pollCount: 0,
+        };
+        sendResponse({ ok: true, active, telemetry: { ...telemetry, active } });
+      })
       .catch(() => sendResponse({ ok: false, active: false }));
     return true;
   }
@@ -366,6 +448,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           await chrome.alarms.create(PREWARM_ALARM_NAME, { when: prewarmAt });
         }
         await chrome.alarms.create(LAUNCH_ALARM_NAME, { when: targetEpochMs });
+        await syncKeepAwake();
       })
       .then(() => sendResponse({ ok: true, targetEpochMs }))
       .catch((err) =>
@@ -392,6 +475,68 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, targetEpochMs: sched?.targetEpochMs ?? null });
       })
       .catch(() => sendResponse({ ok: false, targetEpochMs: null }));
+    return true;
+  }
+
+  if (message?.type === 'PAYMENT_HANDOFF_READY') {
+    const handoff: PaymentHandoffState = {
+      ...(message.payload as PaymentHandoffState),
+      tabId: sender.tab?.id ?? (message.payload as PaymentHandoffState).tabId,
+    };
+    void chrome.storage.session.set({ [PAYMENT_HANDOFF_KEY]: handoff });
+    if (handoff.channel === 'banglaqr') {
+      notifyUser('Bangla QR Ready!', 'Scan the QR code in the Side Panel to complete payment.');
+    }
+    return false;
+  }
+
+  if (message?.type === 'PAYMENT_STATUS_UPDATE') {
+    const update = message.payload as { txnId?: string; status: string };
+    void chrome.storage.session.get(PAYMENT_HANDOFF_KEY).then((res) => {
+      const current = res[PAYMENT_HANDOFF_KEY] as PaymentHandoffState | undefined;
+      if (current) {
+        void chrome.storage.session.set({
+          [PAYMENT_HANDOFF_KEY]: { ...current, status: update.status, updatedAt: Date.now() },
+        });
+      }
+    });
+    if (update.status === 'Settled') {
+      notifyUser('Ticket Confirmed!', 'Your Star Cineplex payment has settled.');
+    }
+    return false;
+  }
+
+  if (message?.type === 'GET_PAYMENT_HANDOFF') {
+    void chrome.storage.session
+      .get(PAYMENT_HANDOFF_KEY)
+      .then((res) => sendResponse({ ok: true, handoff: res[PAYMENT_HANDOFF_KEY] ?? null }))
+      .catch(() => sendResponse({ ok: false, handoff: null }));
+    return true;
+  }
+
+  if (message?.type === 'CLEAR_PAYMENT_HANDOFF') {
+    void chrome.storage.session
+      .remove(PAYMENT_HANDOFF_KEY)
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+
+  if (message?.type === 'FOCUS_TAB') {
+    const { tabId, url } = (message.payload ?? {}) as { tabId?: number; url?: string };
+    void (async () => {
+      if (tabId !== undefined) {
+        const updated = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
+        if (updated) {
+          sendResponse({ ok: true });
+          return;
+        }
+      }
+      if (url) {
+        await chrome.tabs.create({ url, active: true });
+      }
+      sendResponse({ ok: true });
+    })();
     return true;
   }
 

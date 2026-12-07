@@ -88,12 +88,15 @@ export interface AvailabilityResponse {
 export type SeatZone = 'middle' | 'back' | 'front' | 'any';
 export type PaymentMethod = 'sslcommerz-banglaqr' | 'sslcommerz';
 export type TimeWindow = 'any' | 'morning' | 'afternoon' | 'evening';
+export type ShowFormat = 'any' | '2D' | '3D';
 
 export interface BookingPreferences {
   venueId: string;
+  backupVenueIds: string[];
   movieId: string;
   date: string;
   showId: string;
+  preferredFormat: ShowFormat;
   timeWindow: TimeWindow;
   category: string; // 'any' or exact category slug e.g. 'premium', 'semi-recliner'
   seatCount: number;
@@ -104,9 +107,30 @@ export interface BookingPreferences {
   autoClickPay: boolean;
   sniperIntervalSec: number;
   fallbackToAnyCategory: boolean;
+  cascadeFallback: boolean;
   autoSyncEnabled: boolean;
   scheduledLaunchAt: string; // datetime-local string or empty
   burstMode: boolean;
+}
+
+export interface PaymentHandoffState {
+  channel: 'banglaqr' | 'sslcommerz';
+  url: string;
+  txnId?: string;
+  lockTicketId?: string;
+  qrPayload?: string;
+  amountPaisa?: number;
+  expiresAt?: string;
+  status?: string; // Pending, Settled, Failed, Expired
+  tabId?: number;
+  updatedAt: number;
+}
+
+export interface SniperTelemetry {
+  active: boolean;
+  pollCount: number;
+  lastCheckedAt?: string;
+  lastStatus?: string;
 }
 
 export interface ActiveHold {
@@ -200,7 +224,21 @@ export type ExtensionMessage =
       };
     }
   | { type: 'CANCEL_SCHEDULE' }
-  | { type: 'GET_SCHEDULE_STATUS' };
+  | { type: 'GET_SCHEDULE_STATUS' }
+  | { type: 'PAYMENT_HANDOFF_READY'; payload: PaymentHandoffState }
+  | { type: 'PAYMENT_STATUS_UPDATE'; payload: { txnId?: string; status: string } }
+  | { type: 'GET_PAYMENT_HANDOFF' }
+  | { type: 'CLEAR_PAYMENT_HANDOFF' }
+  | { type: 'FOCUS_TAB'; payload: { tabId?: number; url?: string } }
+  | {
+      type: 'SWITCH_QR_TO_CARD';
+      payload: {
+        txnId: string;
+        lockTicketId?: string;
+        phone?: string;
+      };
+    }
+  | { type: 'SNIPER_TELEMETRY'; payload: SniperTelemetry };
 
 export interface AuthCheckResponse {
   ok: boolean;

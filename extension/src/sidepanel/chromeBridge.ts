@@ -4,14 +4,18 @@ import {
   type BookingExecutionResponse,
   type BookingPreferences,
   type ExtensionMessage,
+  type PaymentHandoffState,
+  type SniperTelemetry,
 } from '../lib/types';
 
 const PREFS_STORAGE_KEY = 'sc_autobooker_prefs_v1';
 const SESSION_CREDS_KEY = 'sc_autobooker_session_creds';
+const LOCAL_CREDS_KEY = 'sc_autobooker_local_creds_v1';
 
-export interface SessionCredentials {
+export interface SavedCredentials {
   email: string;
   password: string;
+  rememberLocally: boolean;
 }
 
 export function isExtensionContext(): boolean {
@@ -20,7 +24,9 @@ export function isExtensionContext(): boolean {
 
 export async function sendExtensionMessage<T>(message: ExtensionMessage): Promise<T> {
   if (!isExtensionContext()) {
-    throw new Error('Preview mode: load dist/ as an unpacked Chrome Extension to execute live actions.');
+    throw new Error(
+      'Preview mode: load dist/ as an unpacked Chrome Extension to execute live actions.'
+    );
   }
   return (await chrome.runtime.sendMessage(message)) as T;
 }
@@ -40,9 +46,10 @@ export async function triggerLogout(): Promise<{ ok: boolean; error?: string }> 
   return sendExtensionMessage<{ ok: boolean; error?: string }>({ type: 'LOGOUT' });
 }
 
-export async function triggerQuickLogin(
-  creds: SessionCredentials
-): Promise<{ ok: boolean; error?: string }> {
+export async function triggerQuickLogin(creds: {
+  email: string;
+  password: string;
+}): Promise<{ ok: boolean; error?: string }> {
   return sendExtensionMessage<{ ok: boolean; error?: string }>({
     type: 'QUICK_LOGIN',
     payload: creds,
@@ -77,7 +84,11 @@ export async function stopSniper(): Promise<{ ok: boolean; active?: boolean }> {
   return sendExtensionMessage({ type: 'STOP_SNIPER' });
 }
 
-export async function getSniperStatus(): Promise<{ ok: boolean; active: boolean }> {
+export async function getSniperStatus(): Promise<{
+  ok: boolean;
+  active: boolean;
+  telemetry?: SniperTelemetry;
+}> {
   if (!isExtensionContext()) return { ok: true, active: false };
   return sendExtensionMessage({ type: 'GET_SNIPER_STATUS' });
 }
@@ -102,6 +113,38 @@ export async function getScheduleStatus(): Promise<{
 }> {
   if (!isExtensionContext()) return { ok: true, targetEpochMs: null };
   return sendExtensionMessage({ type: 'GET_SCHEDULE_STATUS' });
+}
+
+export async function getPaymentHandoff(): Promise<{
+  ok: boolean;
+  handoff: PaymentHandoffState | null;
+}> {
+  if (!isExtensionContext()) return { ok: true, handoff: null };
+  return sendExtensionMessage({ type: 'GET_PAYMENT_HANDOFF' });
+}
+
+export async function clearPaymentHandoff(): Promise<{ ok: boolean }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'CLEAR_PAYMENT_HANDOFF' });
+}
+
+export async function focusTab(tabId?: number, url?: string): Promise<void> {
+  if (!isExtensionContext()) {
+    if (url) window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  await sendExtensionMessage({ type: 'FOCUS_TAB', payload: { tabId, url } });
+}
+
+export async function triggerSwitchQrToCard(payload: {
+  txnId: string;
+  lockTicketId?: string;
+  phone?: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  return sendExtensionMessage<{ ok: boolean; error?: string }>({
+    type: 'SWITCH_QR_TO_CARD',
+    payload,
+  });
 }
 
 export function openLoginTab(): void {
@@ -139,32 +182,90 @@ export async function savePreferences(prefs: BookingPreferences): Promise<void> 
 }
 
 /**
- * Session-only credential storage: uses chrome.storage.session (memory-only,
- * automatically wiped when Chrome closes — never persisted to disk).
+ * Loads Quick Login credentials: prefers chrome.storage.local if user opted in to Save,
+ * otherwise falls back to session-only chrome.storage.session.
  */
-export async function loadSessionCredentials(): Promise<SessionCredentials> {
+export async function loadCredentials(): Promise<SavedCredentials> {
   try {
-    if (isExtensionContext() && chrome.storage?.session) {
-      const res = await chrome.storage.session.get(SESSION_CREDS_KEY);
-      const data = res[SESSION_CREDS_KEY] as Partial<SessionCredentials> | undefined;
-      return { email: data?.email ?? '', password: data?.password ?? '' };
+    if (isExtensionContext()) {
+      if (chrome.storage?.local) {
+        const localRes = await chrome.storage.local.get(LOCAL_CREDS_KEY);
+        const saved = localRes[LOCAL_CREDS_KEY] as Partial<SavedCredentials> | undefined;
+        if (saved?.email || saved?.password) {
+          return {
+            email: saved.email ?? '',
+            password: saved.password ?? '',
+            rememberLocally: true,
+          };
+        }
+      }
+      if (chrome.storage?.session) {
+        const sessRes = await chrome.storage.session.get(SESSION_CREDS_KEY);
+        const sess = sessRes[SESSION_CREDS_KEY] as Partial<SavedCredentials> | undefined;
+        return {
+          email: sess?.email ?? '',
+          password: sess?.password ?? '',
+          rememberLocally: false,
+        };
+      }
     }
-    const raw = sessionStorage.getItem(SESSION_CREDS_KEY);
-    if (!raw) return { email: '', password: '' };
-    const data = JSON.parse(raw) as Partial<SessionCredentials>;
-    return { email: data.email ?? '', password: data.password ?? '' };
+    const rawLocal = localStorage.getItem(LOCAL_CREDS_KEY);
+    if (rawLocal) {
+      const parsed = JSON.parse(rawLocal) as Partial<SavedCredentials>;
+      return {
+        email: parsed.email ?? '',
+        password: parsed.password ?? '',
+        rememberLocally: true,
+      };
+    }
+    const rawSess = sessionStorage.getItem(SESSION_CREDS_KEY);
+    if (rawSess) {
+      const parsed = JSON.parse(rawSess) as Partial<SavedCredentials>;
+      return {
+        email: parsed.email ?? '',
+        password: parsed.password ?? '',
+        rememberLocally: false,
+      };
+    }
   } catch {
-    return { email: '', password: '' };
+    // Ignore storage errors
+  }
+  return { email: '', password: '', rememberLocally: false };
+}
+
+export async function saveCredentials(creds: SavedCredentials): Promise<void> {
+  try {
+    if (isExtensionContext()) {
+      if (creds.rememberLocally) {
+        await chrome.storage.local.set({ [LOCAL_CREDS_KEY]: creds });
+        await chrome.storage.session.remove(SESSION_CREDS_KEY);
+      } else {
+        await chrome.storage.session.set({ [SESSION_CREDS_KEY]: creds });
+        await chrome.storage.local.remove(LOCAL_CREDS_KEY);
+      }
+      return;
+    }
+    if (creds.rememberLocally) {
+      localStorage.setItem(LOCAL_CREDS_KEY, JSON.stringify(creds));
+      sessionStorage.removeItem(SESSION_CREDS_KEY);
+    } else {
+      sessionStorage.setItem(SESSION_CREDS_KEY, JSON.stringify(creds));
+      localStorage.removeItem(LOCAL_CREDS_KEY);
+    }
+  } catch {
+    // Ignore storage errors
   }
 }
 
-export async function saveSessionCredentials(creds: SessionCredentials): Promise<void> {
+export async function clearSavedCredentials(): Promise<void> {
   try {
-    if (isExtensionContext() && chrome.storage?.session) {
-      await chrome.storage.session.set({ [SESSION_CREDS_KEY]: creds });
-    } else {
-      sessionStorage.setItem(SESSION_CREDS_KEY, JSON.stringify(creds));
+    if (isExtensionContext()) {
+      await chrome.storage.local.remove(LOCAL_CREDS_KEY);
+      await chrome.storage.session.remove(SESSION_CREDS_KEY);
+      return;
     }
+    localStorage.removeItem(LOCAL_CREDS_KEY);
+    sessionStorage.removeItem(SESSION_CREDS_KEY);
   } catch {
     // Ignore storage errors
   }

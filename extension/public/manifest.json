@@ -9,7 +9,8 @@
     "tabs",
     "alarms",
     "notifications",
-    "cookies"
+    "cookies",
+    "power"
   ],
   "host_permissions": [
     "https://starcineplex.com/*",

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Armchair,
   Calendar,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -21,6 +22,7 @@ import {
   QrCode,
   Radar,
   RefreshCw,
+  Save,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -48,9 +50,12 @@ import {
   type AvailabilityResponse,
   type BookingPreferences,
   type Movie,
+  type PaymentHandoffState,
   type PaymentMethod,
   type SeatZone,
+  type ShowFormat,
   type Showtime,
+  type SniperTelemetry,
   type TimeWindow,
   type Venue,
 } from '../lib/types';
@@ -59,14 +64,18 @@ import { playAlertChime } from './audioAlert';
 import {
   cancelScheduledDrop,
   checkAuthStatus,
+  clearPaymentHandoff,
+  clearSavedCredentials,
+  focusTab,
+  getPaymentHandoff,
   getScheduleStatus,
   getSniperStatus,
   isExtensionContext,
+  loadCredentials,
   loadSavedPreferences,
-  loadSessionCredentials,
   openLoginTab,
+  saveCredentials,
   savePreferences,
-  saveSessionCredentials,
   scheduleDrop,
   startSniper,
   stopSniper,
@@ -74,16 +83,20 @@ import {
   triggerLogout,
   triggerQuickLogin,
   triggerReleaseHold,
+  triggerSwitchQrToCard,
 } from './chromeBridge';
 import { MiniSeatMap } from './components/MiniSeatMap';
+import { PaymentHandoffCard } from './components/PaymentHandoffCard';
 
 const AUTO_SYNC_INTERVAL_SEC = 10;
 
 const DEFAULT_PREFS: BookingPreferences = {
   venueId: '',
+  backupVenueIds: [],
   movieId: '',
   date: '',
   showId: '',
+  preferredFormat: 'any',
   timeWindow: 'any',
   category: 'any',
   seatCount: 2,
@@ -92,8 +105,9 @@ const DEFAULT_PREFS: BookingPreferences = {
   phone: '',
   paymentMethod: 'sslcommerz-banglaqr',
   autoClickPay: false,
-  sniperIntervalSec: 15,
+  sniperIntervalSec: 10,
   fallbackToAnyCategory: true,
+  cascadeFallback: true,
   autoSyncEnabled: true,
   scheduledLaunchAt: '',
   burstMode: true,
@@ -110,6 +124,11 @@ function formatCountdown(targetMs: number, nowMs: number): string {
   return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+function toDatetimeLocalValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 export function App() {
   const [venues, setVenues] = useState<Venue[]>([]);
   const [movies, setMovies] = useState<Movie[]>([]);
@@ -120,6 +139,7 @@ export function App() {
   const [prefs, setPrefs] = useState<BookingPreferences>(DEFAULT_PREFS);
   const prefsRef = useRef<BookingPreferences>(DEFAULT_PREFS);
   const hasHydratedPrefs = useRef(false);
+  const paymentSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingSeats, setLoadingSeats] = useState(false);
@@ -132,9 +152,11 @@ export function App() {
   const [authEmail, setAuthEmail] = useState<string | undefined>(undefined);
   const [logoutBusy, setLogoutBusy] = useState(false);
 
-  // Session-only Quick Login credentials
+  // Quick Login credentials
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [rememberCreds, setRememberCreds] = useState(false);
+  const [credsSavedFlash, setCredsSavedFlash] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [showQuickLogin, setShowQuickLogin] = useState(false);
   const [quickLoginBusy, setQuickLoginBusy] = useState(false);
@@ -142,7 +164,13 @@ export function App() {
   const [turnstileNotice, setTurnstileNotice] = useState<string | null>(null);
 
   const [sniperActive, setSniperActive] = useState(false);
+  const [sniperTelemetry, setSniperTelemetry] = useState<SniperTelemetry>({
+    active: false,
+    pollCount: 0,
+  });
   const [scheduledTargetMs, setScheduledTargetMs] = useState<number | null>(null);
+  const [paymentHandoff, setPaymentHandoff] = useState<PaymentHandoffState | null>(null);
+  const [switchingToCard, setSwitchingToCard] = useState(false);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [activeHold, setActiveHold] = useState<ActiveHold | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -167,31 +195,27 @@ export function App() {
     ]);
   }, []);
 
-  // Tick 1s clock whenever hold or scheduled drop countdown is active
   useEffect(() => {
-    if (!activeHold && !scheduledTargetMs) return;
+    if (!activeHold && !scheduledTargetMs && !paymentHandoff) return;
     const id = setInterval(() => {
       const now = Date.now();
       setNowMs(now);
       if (scheduledTargetMs && now >= scheduledTargetMs) {
         setScheduledTargetMs(null);
-        void getSniperStatus().then((s) => setSniperActive(Boolean(s.active)));
+        void getSniperStatus().then((s) => {
+          setSniperActive(Boolean(s.active));
+          if (s.telemetry) setSniperTelemetry(s.telemetry);
+        });
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [activeHold, scheduledTargetMs]);
+  }, [activeHold, scheduledTargetMs, paymentHandoff]);
 
   useEffect(() => {
     if (hasHydratedPrefs.current) {
       void savePreferences(prefs);
     }
   }, [prefs]);
-
-  useEffect(() => {
-    if (loginEmail || loginPassword) {
-      void saveSessionCredentials({ email: loginEmail, password: loginPassword });
-    }
-  }, [loginEmail, loginPassword]);
 
   const refreshAuth = useCallback(async () => {
     const res = await checkAuthStatus();
@@ -259,10 +283,20 @@ export function App() {
             const validVenue = vList.some((v) => v.id === merged.venueId)
               ? merged.venueId
               : (vList.find((v) => v.shortCode === 'BSC')?.id ?? vList[0]?.id ?? '');
+            const hasShowAtVenue = (mId: string) =>
+              sList.some((s) => s.movieId === mId && s.venueId === validVenue);
+            const firstPlayingMovie =
+              mList.find((m) => hasShowAtVenue(m.id))?.id ?? mList[0]?.id ?? '';
             const validMovie = mList.some((m) => m.id === merged.movieId)
               ? merged.movieId
-              : (mList[0]?.id ?? '');
-            return { ...merged, venueId: validVenue, movieId: validMovie };
+              : firstPlayingMovie;
+            return {
+              ...merged,
+              venueId: validVenue,
+              movieId: validMovie,
+              backupVenueIds: Array.isArray(merged.backupVenueIds) ? merged.backupVenueIds : [],
+              preferredFormat: merged.preferredFormat ?? 'any',
+            };
           });
         } else {
           setPrefs((current) => {
@@ -305,13 +339,18 @@ export function App() {
   );
 
   useEffect(() => {
-    void loadSessionCredentials().then((c) => {
+    void loadCredentials().then((c) => {
       setLoginEmail(c.email);
       setLoginPassword(c.password);
+      setRememberCreds(c.rememberLocally);
     });
     void runFullSync({ initial: true });
-    void getSniperStatus().then((s) => setSniperActive(Boolean(s.active)));
+    void getSniperStatus().then((s) => {
+      setSniperActive(Boolean(s.active));
+      if (s.telemetry) setSniperTelemetry(s.telemetry);
+    });
     void getScheduleStatus().then((s) => setScheduledTargetMs(s.targetEpochMs ?? null));
+    void getPaymentHandoff().then((p) => setPaymentHandoff(p.handoff ?? null));
   }, [runFullSync]);
 
   // 10-second Auto-Sync loop
@@ -329,18 +368,18 @@ export function App() {
     return () => clearInterval(tick);
   }, [prefs.autoSyncEnabled, runFullSync]);
 
-  // Listen for Turnstile Ready / Alert & Login Completed events
+  // Listen for live background/content events
   useEffect(() => {
     if (!isExtensionContext()) return;
-    const listener = (message: { type?: string; message?: string }) => {
+    const listener = (message: { type?: string; message?: string; payload?: unknown }) => {
       if (message?.type === 'LOGIN_TURNSTILE_READY') {
         setTurnstileStatus('ready');
         setTurnstileNotice(null);
-        addLog('success', 'Cloudflare Turnstile passed! Click Sign In on the page.');
+        addLog('success', 'Turnstile passed! Auto-clicking Sign In...');
       } else if (message?.type === 'LOGIN_ALERT_TURNSTILE') {
         const note =
           message.message ??
-          'Cloudflare Turnstile needs manual verification — please solve it and click Sign In.';
+          'Cloudflare Turnstile needs manual verification — solve it and Sign In will auto-submit.';
         setTurnstileStatus('needs_manual');
         setTurnstileNotice(note);
         playAlertChime('attention');
@@ -352,6 +391,30 @@ export function App() {
         playAlertChime('success');
         addLog('success', 'Login detected — auto-syncing session & live seats...');
         void runFullSync({ silent: false });
+      } else if (message?.type === 'SNIPER_TELEMETRY' && message.payload) {
+        const t = message.payload as SniperTelemetry;
+        setSniperTelemetry(t);
+        setSniperActive(t.active);
+      } else if (message?.type === 'PAYMENT_HANDOFF_READY' && message.payload) {
+        const handoff = message.payload as PaymentHandoffState;
+        setPaymentHandoff(handoff);
+        playAlertChime('success');
+        addLog(
+          'success',
+          handoff.channel === 'banglaqr'
+            ? 'Bangla QR ready at bottom of panel — scan to pay!'
+            : 'SSLCommerz payment link ready at bottom of panel!'
+        );
+        setTimeout(() => {
+          paymentSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        }, 120);
+      } else if (message?.type === 'PAYMENT_STATUS_UPDATE' && message.payload) {
+        const update = message.payload as { status: string };
+        setPaymentHandoff((prev) => (prev ? { ...prev, status: update.status } : prev));
+        if (update.status === 'Settled') {
+          playAlertChime('success');
+          addLog('success', 'Payment settled! Tickets confirmed.');
+        }
       }
     };
     chrome.runtime.onMessage.addListener(listener);
@@ -369,18 +432,53 @@ export function App() {
     return Array.from(map.entries());
   }, [venues]);
 
-  const { nowShowingMovies, upcomingMovies } = useMemo(() => {
-    const nowShowing: Movie[] = [];
-    const upcoming: Movie[] = [];
-    for (const m of movies) {
-      if (m.isUpcoming && !m.isNowShowing) {
-        upcoming.push(m);
-      } else {
-        nowShowing.push(m);
+  const { playingHereMovies, playingElsewhereMovies, upcomingMovies, showCountHere } = useMemo(() => {
+    const countHere = new Map<string, number>();
+    const countAny = new Map<string, number>();
+    for (const s of shows) {
+      countAny.set(s.movieId, (countAny.get(s.movieId) ?? 0) + 1);
+      if (!prefs.venueId || s.venueId === prefs.venueId) {
+        countHere.set(s.movieId, (countHere.get(s.movieId) ?? 0) + 1);
       }
     }
-    return { nowShowingMovies: nowShowing, upcomingMovies: upcoming };
-  }, [movies]);
+
+    const here: Movie[] = [];
+    const elsewhere: Movie[] = [];
+    const upcoming: Movie[] = [];
+    for (const m of movies) {
+      if ((countHere.get(m.id) ?? 0) > 0) {
+        here.push(m);
+      } else if ((countAny.get(m.id) ?? 0) > 0) {
+        elsewhere.push(m);
+      } else {
+        upcoming.push(m);
+      }
+    }
+    return {
+      playingHereMovies: here,
+      playingElsewhereMovies: elsewhere,
+      upcomingMovies: upcoming,
+      showCountHere: countHere,
+    };
+  }, [movies, shows, prefs.venueId]);
+
+  const currentVenue = useMemo(
+    () => venues.find((v) => v.id === prefs.venueId) ?? null,
+    [venues, prefs.venueId]
+  );
+
+  const otherBranchesForMovie = useMemo(() => {
+    if (!prefs.movieId) return [] as Array<{ venue: Venue; count: number }>;
+    const counts = new Map<string, number>();
+    for (const s of shows) {
+      if (s.movieId === prefs.movieId && s.venueId !== prefs.venueId) {
+        counts.set(s.venueId, (counts.get(s.venueId) ?? 0) + 1);
+      }
+    }
+    return venues
+      .filter((v) => (counts.get(v.id) ?? 0) > 0)
+      .map((venue) => ({ venue, count: counts.get(venue.id) ?? 0 }));
+  }, [shows, venues, prefs.movieId, prefs.venueId]);
 
   const selectedMovie = useMemo(
     () => movies.find((m) => m.id === prefs.movieId) ?? null,
@@ -417,9 +515,15 @@ export function App() {
 
   const showsForDate = useMemo(() => {
     return showsForMovieAndBranch
-      .filter((s) => s.date === prefs.date && matchesTimeWindow(s.time, prefs.timeWindow))
+      .filter(
+        (s) =>
+          s.date === prefs.date &&
+          matchesTimeWindow(s.time, prefs.timeWindow) &&
+          (prefs.preferredFormat === 'any' ||
+            s.format.toUpperCase() === prefs.preferredFormat.toUpperCase())
+      )
       .sort((a, b) => a.time.localeCompare(b.time));
-  }, [showsForMovieAndBranch, prefs.date, prefs.timeWindow]);
+  }, [showsForMovieAndBranch, prefs.date, prefs.timeWindow, prefs.preferredFormat]);
 
   useEffect(() => {
     if (showsForDate.length === 0) {
@@ -473,14 +577,21 @@ export function App() {
 
   const trimmedPhone = prefs.phone.trim();
   const phoneValid = trimmedPhone === '' || isValidBdPhone(trimmedPhone);
-  const canBookNow = Boolean(
-    selectedShow &&
-      isShowBookable(selectedShow) &&
-      seatPreview &&
-      seatPreview.seatIds.length > 0 &&
-      phoneValid &&
-      !bookingBusy
+  const hasBookableShowNow = Boolean(
+    selectedShow && isShowBookable(selectedShow) && seatPreview && seatPreview.seatIds.length > 0
   );
+
+  const handleToggleBackupBranch = (venueId: string) => {
+    setPrefs((p) => {
+      const exists = p.backupVenueIds.includes(venueId);
+      return {
+        ...p,
+        backupVenueIds: exists
+          ? p.backupVenueIds.filter((id) => id !== venueId)
+          : [...p.backupVenueIds, venueId],
+      };
+    });
+  };
 
   const handleToggleManualSeat = (seatId: string) => {
     setPrefs((p) => {
@@ -492,11 +603,40 @@ export function App() {
     });
   };
 
+  const handleSaveCredentials = async () => {
+    await saveCredentials({
+      email: loginEmail.trim(),
+      password: loginPassword,
+      rememberLocally: rememberCreds,
+    });
+    setCredsSavedFlash(true);
+    setTimeout(() => setCredsSavedFlash(false), 1800);
+    addLog(
+      'success',
+      rememberCreds
+        ? 'Quick Login credentials saved locally.'
+        : 'Quick Login credentials saved for this session.'
+    );
+  };
+
+  const handleClearCredentials = async () => {
+    await clearSavedCredentials();
+    setLoginEmail('');
+    setLoginPassword('');
+    setRememberCreds(false);
+    addLog('info', 'Saved Quick Login credentials cleared.');
+  };
+
   const handleQuickLogin = async () => {
+    await saveCredentials({
+      email: loginEmail.trim(),
+      password: loginPassword,
+      rememberLocally: rememberCreds,
+    });
     setQuickLoginBusy(true);
     setTurnstileStatus('idle');
     setTurnstileNotice(null);
-    addLog('info', 'Opening /login, filling email & password, monitoring Turnstile...');
+    addLog('info', 'Opening /login, filling email & password, auto-signing in when Turnstile passes...');
     try {
       const res = await triggerQuickLogin({
         email: loginEmail.trim(),
@@ -505,7 +645,7 @@ export function App() {
       if (!res.ok) {
         addLog('error', res.error ?? 'Quick login failed.');
       } else {
-        addLog('info', 'Credentials filled — checking Turnstile (sound alert in 8s if manual needed).');
+        addLog('info', 'Credentials filled — will auto-click Sign In once Turnstile passes.');
       }
     } catch (err) {
       addLog('error', err instanceof Error ? err.message : 'Quick login failed.');
@@ -587,11 +727,33 @@ export function App() {
     }
   };
 
+  const handleSwitchQrToCard = async () => {
+    if (!paymentHandoff?.txnId) return;
+    setSwitchingToCard(true);
+    addLog('info', 'Switching Bangla QR to SSLCommerz Card (keeping 10m seat hold)...');
+    try {
+      const res = await triggerSwitchQrToCard({
+        txnId: paymentHandoff.txnId,
+        lockTicketId: paymentHandoff.lockTicketId ?? activeHold?.ticketId,
+        phone: trimmedPhone,
+      });
+      if (res.ok) {
+        addLog('success', 'Switched to Card — redirecting to SSLCommerz with seat hold intact!');
+      } else {
+        addLog('error', res.error ?? 'Could not switch to Card.');
+      }
+    } catch (err) {
+      addLog('error', err instanceof Error ? err.message : 'Could not switch to Card.');
+    } finally {
+      setSwitchingToCard(false);
+    }
+  };
+
   const handleToggleSniper = async () => {
     if (sniperActive) {
       await stopSniper();
       setSniperActive(false);
-      addLog('warn', 'Sniper polling stopped.');
+      addLog('warn', 'Drop Watcher / Sniper stopped (Keep-Awake released).');
       return;
     }
     if (!phoneValid) {
@@ -604,19 +766,30 @@ export function App() {
       addLog(
         'success',
         prefs.burstMode
-          ? 'Burst Sniper active — polling every 2s with 5x conflict retry!'
-          : `Sniper active — polling every ${prefs.sniperIntervalSec}s.`
+          ? 'Burst Drop Watcher active (2s poll + Keep-Awake ON)!'
+          : 'Upcoming Drop Watcher active (10s poll + Keep-Awake ON)!'
       );
     } else {
-      addLog('error', res.error ?? 'Failed to start Sniper.');
+      addLog('error', res.error ?? 'Failed to start Drop Watcher.');
     }
+  };
+
+  const setSchedulePreset = (preset: '1m' | '5m' | 'tomorrow10am') => {
+    const d = new Date();
+    if (preset === '1m') d.setMinutes(d.getMinutes() + 1);
+    else if (preset === '5m') d.setMinutes(d.getMinutes() + 5);
+    else {
+      d.setDate(d.getDate() + 1);
+      d.setHours(10, 0, 0, 0);
+    }
+    setPrefs((p) => ({ ...p, scheduledLaunchAt: toDatetimeLocalValue(d) }));
   };
 
   const handleArmSchedule = async () => {
     if (scheduledTargetMs) {
       await cancelScheduledDrop();
       setScheduledTargetMs(null);
-      addLog('warn', 'Scheduled drop cancelled.');
+      addLog('warn', 'Scheduled drop cancelled (Keep-Awake released).');
       return;
     }
     if (!prefs.scheduledLaunchAt) {
@@ -633,12 +806,17 @@ export function App() {
       setScheduledTargetMs(res.targetEpochMs);
       addLog(
         'success',
-        `Drop scheduled for ${new Date(res.targetEpochMs).toLocaleString()} (pre-warms 30s early, 2s burst at launch).`
+        `Scheduled Watch & Auto-Book for ${selectedMovie?.title.en ?? 'movie'} at ${new Date(res.targetEpochMs).toLocaleString()} (Keep-Awake ON).`
       );
     } else {
       addLog('error', res.error ?? 'Could not schedule drop.');
     }
   };
+
+  const backupBranchCandidates = useMemo(
+    () => venues.filter((v) => v.id !== prefs.venueId),
+    [venues, prefs.venueId]
+  );
 
   return (
     <div className="mx-auto flex min-h-screen max-w-md flex-col bg-zinc-950 text-zinc-100">
@@ -686,7 +864,7 @@ export function App() {
           </div>
         </div>
 
-        {/* Auth Bar — BOTH Go to Login Page AND Quick Login + Logout */}
+        {/* Auth Bar */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/70 px-3 py-1.5 text-[11px]">
           <div className="flex min-w-0 items-center gap-2">
             {authState === 'authenticated' ? (
@@ -743,12 +921,21 @@ export function App() {
           </div>
         </div>
 
-        {/* Collapsible Session-Only Quick Login Drawer */}
+        {/* Collapsible Quick Login Drawer */}
         {showQuickLogin && (
           <div className="mt-2.5 space-y-2 rounded-xl border border-amber-400/30 bg-zinc-900/95 p-3">
             <div className="flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-amber-300">Quick Login (Session-Only)</span>
-              <span className="text-[10px] text-zinc-400">Wiped when Chrome closes</span>
+              <span className="font-semibold text-amber-300">Quick Login (Auto Sign-In)</span>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-[10px] text-zinc-300">
+                <input
+                  id="remember-creds"
+                  type="checkbox"
+                  checked={rememberCreds}
+                  onChange={(e) => setRememberCreds(e.target.checked)}
+                  className="h-3 w-3 accent-amber-400"
+                />
+                Remember locally
+              </label>
             </div>
             <div className="space-y-1.5">
               <input
@@ -778,7 +965,7 @@ export function App() {
                 </button>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={quickLoginBusy || !loginEmail.trim() || !loginPassword}
@@ -790,13 +977,37 @@ export function App() {
                 ) : (
                   <LogIn className="h-3.5 w-3.5" />
                 )}
-                Fill & Open Login
+                Fill & Auto Sign In
+              </button>
+              <button
+                type="button"
+                disabled={!loginEmail.trim() && !loginPassword}
+                onClick={() => void handleSaveCredentials()}
+                title="Save credentials"
+                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] font-medium text-zinc-200 hover:border-amber-400 hover:text-amber-300 disabled:opacity-40"
+              >
+                {credsSavedFlash ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                {credsSavedFlash ? 'Saved' : 'Save'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleClearCredentials()}
+                title="Clear saved credentials"
+                aria-label="Clear saved credentials"
+                className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:border-rose-500/40 hover:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => playAlertChime('attention')}
                 title="Test alert sound"
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] text-zinc-300 hover:text-white"
+                aria-label="Test alert sound"
+                className="inline-flex items-center rounded-lg border border-zinc-800 bg-zinc-950 p-1.5 text-zinc-400 hover:text-white"
               >
                 <Volume2 className="h-3.5 w-3.5" />
               </button>
@@ -804,7 +1015,7 @@ export function App() {
             {turnstileStatus === 'ready' && (
               <div className="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2 text-[11px] text-emerald-300">
                 <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                <span>Turnstile passed! Click Sign In on the page.</span>
+                <span>Turnstile passed! Auto-submitting Sign In...</span>
               </div>
             )}
             {turnstileNotice && (
@@ -817,7 +1028,7 @@ export function App() {
         )}
       </header>
 
-      {/* Main Scrollable Content */}
+      {/* Main Sequential 6-Step Flow */}
       <main className="flex-1 space-y-4 p-4 pb-28">
         {catalogError && (
           <div className="flex items-start gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 p-3 text-xs text-rose-200">
@@ -826,77 +1037,27 @@ export function App() {
           </div>
         )}
 
-        {/* Active Seat Hold Countdown Banner */}
-        {activeHold && (
-          <section className="rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                <div>
-                  <p className="text-xs font-semibold text-emerald-200">
-                    Seats Locked: {activeHold.seatIds.join(', ')}
-                  </p>
-                  <p className="font-mono text-[11px] text-emerald-400">
-                    Hold expires in {formatCountdown(Date.parse(activeHold.expiresAt), nowMs)}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleReleaseHold()}
-                className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/60 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-900/70"
-              >
-                <Trash2 className="h-3 w-3" /> Release
-              </button>
-            </div>
-          </section>
-        )}
-
-        {/* Section 1: Real-Time Server Dropdowns */}
-        <section className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5">
+        {/* STEP 1 — Movie & Branch */}
+        <section
+          data-step="1"
+          className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5"
+        >
           <div className="flex items-center justify-between">
             <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
-              <Film className="h-3.5 w-3.5 text-amber-400" /> 1. Live Show Selection
+              <Film className="h-3.5 w-3.5 text-amber-400" /> 1. Movie & Branch
             </h2>
             <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-400">
               {shows.length} live shows
             </span>
           </div>
 
-          <div className="space-y-1">
-            <label
-              htmlFor="branch-select"
-              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
-            >
-              <MapPin className="h-3.5 w-3.5 text-rose-400" /> Branch
-            </label>
-            <select
-              id="branch-select"
-              value={prefs.venueId}
-              onChange={(e) =>
-                setPrefs((p) => ({ ...p, venueId: e.target.value, showId: '', manualSeatIds: [] }))
-              }
-              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
-            >
-              {venues.length === 0 && <option value="">Loading branches...</option>}
-              {venuesByCity.map(([city, list]) => (
-                <optgroup key={city} label={city}>
-                  {list.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      [{v.shortCode}] {v.name.en}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-          </div>
-
+          {/* 1A. Movie */}
           <div className="space-y-1">
             <label
               htmlFor="movie-select"
               className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
             >
-              <Film className="h-3.5 w-3.5 text-amber-400" /> Movie (Now Showing & Upcoming)
+              <Film className="h-3.5 w-3.5 text-amber-400" /> Movie
             </label>
             <select
               id="movie-select"
@@ -907,18 +1068,31 @@ export function App() {
               className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
             >
               {movies.length === 0 && <option value="">Loading movies...</option>}
-              {nowShowingMovies.length > 0 && (
-                <optgroup label="Now Showing">
-                  {nowShowingMovies.map((m) => (
+              {playingHereMovies.length > 0 && (
+                <optgroup
+                  label={`Now Showing at ${currentVenue?.shortCode ?? 'Selected Branch'} (${playingHereMovies.length})`}
+                >
+                  {playingHereMovies.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.title.en}
-                      {m.formats?.length ? ` (${m.formats.join('/')})` : ''}
+                      {m.formats?.length ? ` (${m.formats.join('/')})` : ''} ·{' '}
+                      {showCountHere.get(m.id) ?? 0} shows
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {playingElsewhereMovies.length > 0 && (
+                <optgroup label={`Now Showing at Other Branches (${playingElsewhereMovies.length})`}>
+                  {playingElsewhereMovies.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.title.en}
+                      {m.formats?.length ? ` (${m.formats.join('/')})` : ''} · other branches
                     </option>
                   ))}
                 </optgroup>
               )}
               {upcomingMovies.length > 0 && (
-                <optgroup label="Upcoming (Pre-Arm Drops)">
+                <optgroup label={`Upcoming / No Shows Yet (${upcomingMovies.length})`}>
                   {upcomingMovies.map((m) => (
                     <option key={m.id} value={m.id}>
                       [Upcoming] {m.title.en}
@@ -957,15 +1131,118 @@ export function App() {
             )}
           </div>
 
+          {/* 1B. Primary Branch + Backup Branches */}
           <div className="space-y-1.5">
-            <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-              <Calendar className="h-3.5 w-3.5 text-amber-400" /> Date
-            </span>
+            <label
+              htmlFor="branch-select"
+              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+            >
+              <MapPin className="h-3.5 w-3.5 text-rose-400" /> Primary Branch
+            </label>
+            <select
+              id="branch-select"
+              value={prefs.venueId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setPrefs((p) => ({
+                  ...p,
+                  venueId: nextId,
+                  backupVenueIds: p.backupVenueIds.filter((id) => id !== nextId),
+                  showId: '',
+                  manualSeatIds: [],
+                }));
+              }}
+              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
+            >
+              {venues.length === 0 && <option value="">Loading branches...</option>}
+              {venuesByCity.map(([city, list]) => (
+                <optgroup key={city} label={city}>
+                  {list.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      [{v.shortCode}] {v.name.en}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+
+            {backupBranchCandidates.length > 0 && (
+              <div className="space-y-1 pt-0.5">
+                <span className="text-[10px] font-medium text-zinc-400">
+                  Backup Branches (optional fallback if primary is full):
+                </span>
+                <div className="flex flex-wrap gap-1">
+                  {backupBranchCandidates.map((v) => {
+                    const selected = prefs.backupVenueIds.includes(v.id);
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => handleToggleBackupBranch(v.id)}
+                        aria-pressed={selected}
+                        title={v.name.en}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                          selected
+                            ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                            : 'border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
+                        }`}
+                      >
+                        {v.shortCode}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* STEP 2 — Date, Format & Showtime */}
+        <section
+          data-step="2"
+          className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5"
+        >
+          <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
+            <Calendar className="h-3.5 w-3.5 text-amber-400" /> 2. Date, Format & Showtime
+          </h2>
+
+          {/* Date Pills or Other-Branch Switch / Upcoming Notice */}
+          <div className="space-y-1.5">
+            <span className="text-xs font-medium text-zinc-300">Date</span>
             {availableDates.length === 0 ? (
-              <p className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-400">
-                No showtimes published yet — arm <strong>Schedule Drop</strong> or{' '}
-                <strong>Burst Sniper</strong> below to catch them the instant they drop!
-              </p>
+              otherBranchesForMovie.length > 0 ? (
+                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-[11px] text-zinc-300">
+                  <p>
+                    No shows at <strong>{currentVenue?.shortCode ?? 'this branch'}</strong> —
+                    currently playing at:
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {otherBranchesForMovie.map(({ venue, count }) => (
+                      <button
+                        key={venue.id}
+                        type="button"
+                        onClick={() =>
+                          setPrefs((p) => ({
+                            ...p,
+                            venueId: venue.id,
+                            backupVenueIds: p.backupVenueIds.filter((id) => id !== venue.id),
+                            showId: '',
+                            manualSeatIds: [],
+                          }))
+                        }
+                        className="rounded-md border border-amber-400/50 bg-amber-400/10 px-2 py-1 font-mono text-[10px] font-semibold text-amber-300 hover:bg-amber-400/20"
+                      >
+                        [{venue.shortCode}] ({count} shows)
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <p className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200/90">
+                  Upcoming drop! Use <strong>Step 5 (Schedule Drop)</strong> or click{' '}
+                  <strong>Watch & Auto-Book Drop</strong> below.
+                </p>
+              )
             ) : (
               <div className="flex flex-wrap gap-1.5">
                 {availableDates.map(({ date, count }) => {
@@ -992,9 +1269,32 @@ export function App() {
             )}
           </div>
 
-          {/* Time Window + Showtime */}
-          <div className="grid grid-cols-3 gap-2">
-            <div className="col-span-1 space-y-1">
+          {/* Format + Time Slot */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label htmlFor="format-select" className="text-xs font-medium text-zinc-300">
+                Format
+              </label>
+              <select
+                id="format-select"
+                value={prefs.preferredFormat}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    preferredFormat: e.target.value as ShowFormat,
+                    showId: '',
+                    manualSeatIds: [],
+                  }))
+                }
+                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
+              >
+                <option value="any">Any Format (2D / 3D)</option>
+                <option value="3D">3D Preferred</option>
+                <option value="2D">2D Preferred</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
               <label htmlFor="time-window-select" className="text-xs font-medium text-zinc-300">
                 Time Slot
               </label>
@@ -1009,57 +1309,68 @@ export function App() {
                     manualSeatIds: [],
                   }))
                 }
-                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
               >
-                <option value="any">Any</option>
-                <option value="morning">Morning</option>
-                <option value="afternoon">Afternoon</option>
-                <option value="evening">Evening</option>
-              </select>
-            </div>
-
-            <div className="col-span-2 space-y-1">
-              <label
-                htmlFor="showtime-select"
-                className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
-              >
-                <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
-              </label>
-              <select
-                id="showtime-select"
-                value={prefs.showId}
-                onChange={(e) =>
-                  setPrefs((p) => ({
-                    ...p,
-                    showId: e.target.value,
-                    category: 'any',
-                    manualSeatIds: [],
-                  }))
-                }
-                disabled={showsForDate.length === 0}
-                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 disabled:opacity-50"
-              >
-                {showsForDate.length === 0 && <option value="">Waiting for drop...</option>}
-                {showsForDate.map((s) => {
-                  const open = isShowBookable(s);
-                  const minPrice = s.priceRange?.minPaisa ?? s.pricing[0]?.price ?? 0;
-                  return (
-                    <option key={s.id} value={s.id}>
-                      {formatShowTime12h(s.time)} · {s.format} · {s.availableSeats}/{s.totalSeats}{' '}
-                      · {formatBdt(minPrice)} {open ? '' : '[Closed]'}
-                    </option>
-                  );
-                })}
+                <option value="any">Any Time</option>
+                <option value="morning">Morning (&lt;12 PM)</option>
+                <option value="afternoon">Afternoon (12–5 PM)</option>
+                <option value="evening">Evening (5 PM+)</option>
               </select>
             </div>
           </div>
 
+          {/* Showtime Dropdown */}
           <div className="space-y-1">
             <label
-              htmlFor="category-select"
+              htmlFor="showtime-select"
               className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
             >
-              <Armchair className="h-3.5 w-3.5 text-amber-400" /> Seat Type / Category
+              <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
+            </label>
+            <select
+              id="showtime-select"
+              value={prefs.showId}
+              onChange={(e) =>
+                setPrefs((p) => ({
+                  ...p,
+                  showId: e.target.value,
+                  category: 'any',
+                  manualSeatIds: [],
+                }))
+              }
+              disabled={showsForDate.length === 0}
+              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 disabled:opacity-50"
+            >
+              {showsForDate.length === 0 && <option value="">Waiting for matching drop...</option>}
+              {showsForDate.map((s) => {
+                const open = isShowBookable(s);
+                const minPrice = s.priceRange?.minPaisa ?? s.pricing[0]?.price ?? 0;
+                return (
+                  <option key={s.id} value={s.id}>
+                    {formatShowTime12h(s.time)} · {s.format} · {s.availableSeats}/{s.totalSeats} ·{' '}
+                    {formatBdt(minPrice)} {open ? '' : '[Closed]'}
+                  </option>
+                );
+              })}
+            </select>
+          </div>
+        </section>
+
+        {/* STEP 3 — Seats & Mini Map */}
+        <section
+          data-step="3"
+          className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
+              <Armchair className="h-3.5 w-3.5 text-amber-400" /> 3. Seats & Mini Map
+            </h2>
+            {loadingSeats && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
+          </div>
+
+          <div className="space-y-1">
+            <label htmlFor="category-select" className="text-xs font-medium text-zinc-300">
+              Seat Type / Category
             </label>
             <select
               id="category-select"
@@ -1067,7 +1378,7 @@ export function App() {
               onChange={(e) =>
                 setPrefs((p) => ({ ...p, category: e.target.value, manualSeatIds: [] }))
               }
-              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
+              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
             >
               <option value="any">Any Available Category</option>
               {(selectedShow?.pricing ?? []).map((p) => (
@@ -1077,16 +1388,6 @@ export function App() {
                 </option>
               ))}
             </select>
-          </div>
-        </section>
-
-        {/* Section 2: Seat Strategy & Upgraded Mini Seat Map */}
-        <section className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5">
-          <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
-              <Armchair className="h-3.5 w-3.5 text-amber-400" /> 2. Seat Strategy
-            </h2>
-            {loadingSeats && <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />}
           </div>
 
           <div className="grid grid-cols-2 gap-2.5">
@@ -1132,19 +1433,6 @@ export function App() {
             </div>
           </div>
 
-          <label className="flex items-center justify-between rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-300">
-            <span>Auto-fallback to any open seat if preferred type is full</span>
-            <input
-              id="fallback-any-cat"
-              type="checkbox"
-              checked={prefs.fallbackToAnyCategory}
-              onChange={(e) =>
-                setPrefs((p) => ({ ...p, fallbackToAnyCategory: e.target.checked }))
-              }
-              className="h-3.5 w-3.5 accent-amber-400"
-            />
-          </label>
-
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5 text-xs">
             {seatPreview ? (
               <div className="flex items-center justify-between gap-2">
@@ -1167,8 +1455,8 @@ export function App() {
             ) : (
               <p className="text-[11px] text-zinc-400">
                 {selectedShow
-                  ? 'No matching seats currently open — use Burst Sniper to auto-lock when freed.'
-                  : 'Choose a showtime above (or arm Schedule Drop for upcoming movies).'}
+                  ? 'No matching seats open — use Watch & Auto-Book to grab freed seats.'
+                  : 'Ready to watch! Best available seats will auto-lock when showtimes drop.'}
               </p>
             )}
           </div>
@@ -1200,70 +1488,38 @@ export function App() {
               onClearManual={() => setPrefs((p) => ({ ...p, manualSeatIds: [] }))}
             />
           )}
+
+          <div className="space-y-1.5">
+            <label className="flex items-center justify-between rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-300">
+              <span>Cascade Fallback (any open time/format if preferred unavailable)</span>
+              <input
+                id="cascade-fallback"
+                type="checkbox"
+                checked={prefs.cascadeFallback}
+                onChange={(e) => setPrefs((p) => ({ ...p, cascadeFallback: e.target.checked }))}
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+            </label>
+            <label className="flex items-center justify-between rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-300">
+              <span>Auto-fallback to any open seat category if preferred is full</span>
+              <input
+                id="fallback-any-cat"
+                type="checkbox"
+                checked={prefs.fallbackToAnyCategory}
+                onChange={(e) =>
+                  setPrefs((p) => ({ ...p, fallbackToAnyCategory: e.target.checked }))
+                }
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+            </label>
+          </div>
         </section>
 
-        {/* Section 3: Scheduled Drop & High-Traffic Burst Mode */}
-        <section className="space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/60 p-3.5">
-          <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-amber-300 uppercase">
-              <Timer className="h-3.5 w-3.5 text-amber-400" /> 3. Schedule Drop (High-Traffic)
-            </h2>
-            <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
-              <Flame className="h-3 w-3" /> 5x 409 Retry
-            </span>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <input
-              id="schedule-launch-input"
-              type="datetime-local"
-              step="1"
-              value={prefs.scheduledLaunchAt}
-              onChange={(e) => setPrefs((p) => ({ ...p, scheduledLaunchAt: e.target.value }))}
-              disabled={Boolean(scheduledTargetMs)}
-              className="min-w-0 flex-1 rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-amber-400 disabled:opacity-60"
-            />
-            <button
-              type="button"
-              onClick={() => void handleArmSchedule()}
-              className={`shrink-0 rounded-xl px-3 py-2 text-xs font-bold transition ${
-                scheduledTargetMs
-                  ? 'border border-rose-500/50 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30'
-                  : 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
-              }`}
-            >
-              {scheduledTargetMs ? 'Cancel' : 'Arm Drop'}
-            </button>
-          </div>
-
-          {scheduledTargetMs && (
-            <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs">
-              <span className="font-medium text-amber-200">Drop armed (pre-warms 30s early)</span>
-              <span className="font-mono font-bold text-amber-300">
-                {formatCountdown(scheduledTargetMs, nowMs)}
-              </span>
-            </div>
-          )}
-
-          <label className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] text-zinc-300">
-            <div>
-              <p className="font-medium text-zinc-200">High-Traffic Burst Mode (2s Poll)</p>
-              <p className="text-[10px] text-zinc-400">
-                Rapid 2s API polling + instant 409 seat-steal fallback for blockbuster drops
-              </p>
-            </div>
-            <input
-              id="burst-mode-toggle"
-              type="checkbox"
-              checked={prefs.burstMode}
-              onChange={(e) => setPrefs((p) => ({ ...p, burstMode: e.target.checked }))}
-              className="h-4 w-4 accent-amber-400"
-            />
-          </label>
-        </section>
-
-        {/* Section 4: Checkout Preferences (No Max Budget) */}
-        <section className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5">
+        {/* STEP 4 — Checkout Preferences */}
+        <section
+          data-step="4"
+          className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5"
+        >
           <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" /> 4. Checkout Preferences
           </h2>
@@ -1274,13 +1530,13 @@ export function App() {
                 {
                   id: 'sslcommerz-banglaqr',
                   label: 'Bangla QR',
-                  sub: 'bKash / Nagad / Bank',
+                  sub: 'QR + Switch to Card',
                   icon: QrCode,
                 },
                 {
                   id: 'sslcommerz',
                   label: 'Cards & more',
-                  sub: 'Visa / MC / AMEX',
+                  sub: 'Link + Copy Button',
                   icon: CreditCard,
                 },
               ] as const
@@ -1331,7 +1587,7 @@ export function App() {
             <div>
               <p className="text-xs font-medium text-zinc-200">Auto-click Pay on /checkout</p>
               <p className="text-[10px] text-zinc-400">
-                Jumps straight to Bangla QR / SSLCommerz after locking seats
+                Shows Bangla QR or SSLCommerz Link in Step 6 below automatically
               </p>
             </div>
             <input
@@ -1344,6 +1600,174 @@ export function App() {
             />
           </div>
         </section>
+
+        {/* STEP 5 — Schedule Drop & Burst Mode (Works for Upcoming & Live Movies) */}
+        <section
+          data-step="5"
+          className="space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/60 p-3.5"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-amber-300 uppercase">
+              <Timer className="h-3.5 w-3.5 text-amber-400" /> 5. Schedule Drop & Burst
+            </h2>
+            <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
+              <Flame className="h-3 w-3" /> 5x 409 Retry
+            </span>
+          </div>
+
+          <p className="text-[11px] text-zinc-400">
+            Schedule Watch &amp; Auto-Book start time for{' '}
+            <strong className="text-zinc-200">{selectedMovie?.title.en ?? 'selected movie'}</strong>:
+          </p>
+
+          {/* Quick Schedule Presets */}
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              disabled={Boolean(scheduledTargetMs)}
+              onClick={() => setSchedulePreset('1m')}
+              className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
+            >
+              +1 min
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(scheduledTargetMs)}
+              onClick={() => setSchedulePreset('5m')}
+              className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
+            >
+              +5 min
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(scheduledTargetMs)}
+              onClick={() => setSchedulePreset('tomorrow10am')}
+              className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
+            >
+              Tomorrow 10:00 AM
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              id="schedule-launch-input"
+              type="datetime-local"
+              step="1"
+              value={prefs.scheduledLaunchAt}
+              onChange={(e) => setPrefs((p) => ({ ...p, scheduledLaunchAt: e.target.value }))}
+              disabled={Boolean(scheduledTargetMs)}
+              className="min-w-0 flex-1 rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-amber-400 disabled:opacity-60"
+            />
+            <button
+              type="button"
+              onClick={() => void handleArmSchedule()}
+              className={`shrink-0 rounded-xl px-3 py-2 text-xs font-bold transition ${
+                scheduledTargetMs
+                  ? 'border border-rose-500/50 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30'
+                  : 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
+              }`}
+            >
+              {scheduledTargetMs ? 'Cancel' : 'Arm Drop'}
+            </button>
+          </div>
+
+          {scheduledTargetMs && (
+            <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs">
+              <span className="font-medium text-amber-200">
+                Armed (pre-warms 30s early · Awake ON)
+              </span>
+              <span className="font-mono font-bold text-amber-300">
+                {formatCountdown(scheduledTargetMs, nowMs)}
+              </span>
+            </div>
+          )}
+
+          <label className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] text-zinc-300">
+            <div>
+              <p className="font-medium text-zinc-200">High-Traffic Burst Mode (2s vs 10s Poll)</p>
+              <p className="text-[10px] text-zinc-400">
+                Auto Keep-Awake keeps your PC from sleeping while watching
+              </p>
+            </div>
+            <input
+              id="burst-mode-toggle"
+              type="checkbox"
+              checked={prefs.burstMode}
+              onChange={(e) => setPrefs((p) => ({ ...p, burstMode: e.target.checked }))}
+              className="h-4 w-4 accent-amber-400"
+            />
+          </label>
+
+          {/* Live Drop Radar Status */}
+          {sniperActive && (
+            <div className="space-y-1.5 rounded-xl border border-rose-500/40 bg-rose-950/25 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Radar className="h-4 w-4 animate-pulse text-rose-400" />
+                  <span className="text-xs font-bold text-rose-200">
+                    Watching: {selectedMovie?.title.en ?? 'Selected Movie'}
+                  </span>
+                </div>
+                <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                  Awake ON
+                </span>
+              </div>
+              <p className="font-mono text-[10px] text-zinc-300">
+                Checked {sniperTelemetry.pollCount} times
+                {sniperTelemetry.lastCheckedAt ? ` · Last: ${sniperTelemetry.lastCheckedAt}` : ''}
+                {sniperTelemetry.lastStatus ? ` · ${sniperTelemetry.lastStatus}` : ''}
+              </p>
+            </div>
+          )}
+        </section>
+
+        {/* STEP 6 — Payment Handoff (At the Very Bottom — Auto-Scrolls on Arrival) */}
+        <div ref={paymentSectionRef} data-step="6" className="space-y-3">
+          {activeHold && (
+            <section className="rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  <div>
+                    <p className="text-xs font-semibold text-emerald-200">
+                      Seats Locked: {activeHold.seatIds.join(', ')}
+                    </p>
+                    <p className="font-mono text-[11px] text-emerald-400">
+                      Hold expires in {formatCountdown(Date.parse(activeHold.expiresAt), nowMs)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleReleaseHold()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/60 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-900/70"
+                >
+                  <Trash2 className="h-3 w-3" /> Release
+                </button>
+              </div>
+            </section>
+          )}
+
+          {paymentHandoff ? (
+            <PaymentHandoffCard
+              handoff={paymentHandoff}
+              nowMs={nowMs}
+              switchingToCard={switchingToCard}
+              onFocusTab={() => void focusTab(paymentHandoff.tabId, paymentHandoff.url)}
+              onSwitchToCard={() => void handleSwitchQrToCard()}
+              onDismiss={() => {
+                setPaymentHandoff(null);
+                void clearPaymentHandoff();
+              }}
+            />
+          ) : (
+            <section className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-3 text-center">
+              <p className="text-[11px] font-medium text-zinc-400">
+                6. Payment QR / Link will appear right here once seats lock &amp; checkout initiates.
+              </p>
+            </section>
+          )}
+        </div>
 
         {/* Collapsible Activity Log */}
         <section className="rounded-2xl border border-zinc-800/90 bg-zinc-900/40">
@@ -1388,34 +1812,52 @@ export function App() {
 
       {/* Sticky Bottom Action Footer */}
       <footer className="fixed right-0 bottom-0 left-0 z-20 mx-auto max-w-md border-t border-zinc-800 bg-zinc-950/95 p-3 backdrop-blur">
-        <div className="grid grid-cols-5 gap-2">
-          <button
-            type="button"
-            disabled={!canBookNow}
-            onClick={() => void handleInstantBook()}
-            className="col-span-3 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 px-3 py-2.5 text-xs font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-300 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            {bookingBusy ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <Zap className="h-4 w-4" />
-            )}
-            Lock & Checkout
-          </button>
+        {hasBookableShowNow ? (
+          <div className="grid grid-cols-5 gap-2">
+            <button
+              type="button"
+              disabled={!phoneValid || bookingBusy}
+              onClick={() => void handleInstantBook()}
+              className="col-span-3 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 px-3 py-2.5 text-xs font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-300 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {bookingBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Zap className="h-4 w-4" />
+              )}
+              Lock & Checkout
+            </button>
 
+            <button
+              type="button"
+              onClick={() => void handleToggleSniper()}
+              className={`col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
+                sniperActive
+                  ? 'border-rose-500 bg-rose-600/20 text-rose-300 hover:bg-rose-600/30'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-amber-400/60 hover:text-amber-300'
+              }`}
+            >
+              <Radar className={`h-4 w-4 ${sniperActive ? 'animate-pulse text-rose-400' : ''}`} />
+              {sniperActive ? 'Stop' : prefs.burstMode ? 'Burst' : 'Watch'}
+            </button>
+          </div>
+        ) : (
           <button
             type="button"
+            disabled={!phoneValid}
             onClick={() => void handleToggleSniper()}
-            className={`col-span-2 inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
+            className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition disabled:opacity-40 ${
               sniperActive
-                ? 'border-rose-500 bg-rose-600/20 text-rose-300 hover:bg-rose-600/30'
-                : 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-amber-400/60 hover:text-amber-300'
+                ? 'border border-rose-500 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30'
+                : 'bg-gradient-to-r from-amber-400 to-amber-500 text-zinc-950 shadow-lg shadow-amber-500/20 hover:from-amber-300 hover:to-amber-400'
             }`}
           >
             <Radar className={`h-4 w-4 ${sniperActive ? 'animate-pulse text-rose-400' : ''}`} />
-            {sniperActive ? 'Stop' : prefs.burstMode ? 'Burst' : 'Sniper'}
+            {sniperActive
+              ? `Stop Drop Watcher (${sniperTelemetry.pollCount} checks)`
+              : `Watch & Auto-Book Drop (${prefs.burstMode ? '2s Burst' : '10s Poll'})`}
           </button>
-        </div>
+        )}
       </footer>
     </div>
   );
