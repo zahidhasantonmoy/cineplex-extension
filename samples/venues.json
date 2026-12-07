@@ -1,0 +1,134 @@
+{
+  "capturedAt": "2026-12-07T16:06:07Z",
+  "endpoint": "GET https://api.kichole.com/catalog/api/venues",
+  "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+  "count": 9,
+  "venues": [
+    {
+      "id": "429925b0-b1a5-42bd-b109-4d189c608797",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "BLI",
+      "slug": "bali-arcade",
+      "name": {
+        "en": "Bali Arcade, Chattogram",
+        "bn": "বালি আর্কেড, চট্টগ্রাম"
+      },
+      "cityName": "Chittagong",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 6
+    },
+    {
+      "id": "c4671ef9-2d06-4d4a-b0aa-d7754aad7e4c",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "BMM",
+      "slug": "bangladesh-military-museum",
+      "name": {
+        "en": "Bangladesh Military Museum, Bijoy Shoroni",
+        "bn": "বাংলাদেশ সামরিক জাদুঘর, বিজয় সরণি"
+      },
+      "cityName": "Dhaka",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 5
+    },
+    {
+      "id": "8be12859-1385-45b6-89da-46ab8154ea3d",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "BSC",
+      "slug": "bashundhara-city",
+      "name": {
+        "en": "Bashundhara City Shopping Mall, Panthapath",
+        "bn": "বসুন্ধরা সিটি শপিং মল, পান্থপথ"
+      },
+      "cityName": "Dhaka",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 1
+    },
+    {
+      "id": "1ab63a71-af64-444f-85aa-d682bfd2609c",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "CPU",
+      "slug": "centrepoint-uttara",
+      "name": {
+        "en": "Centrepoint, Uttara",
+        "bn": "সেন্টারপয়েন্ট, উত্তরা"
+      },
+      "cityName": "Dhaka",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 8
+    },
+    {
+      "id": "ec41bb92-83ea-4eeb-939f-67b1c6ab51bd",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "FLS",
+      "slug": "finlay-square-chattogram",
+      "name": {
+        "en": "Finlay Square, Chattogram",
+        "bn": "ফিনলে স্কয়ার, চট্টগ্রাম"
+      },
+      "cityName": "Chittagong",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 10
+    },
+    {
+      "id": "9dfeb55a-5db5-48a1-b54b-312b94be94b6",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "SS",
+      "slug": "shimanto-shambhar",
+      "name": {
+        "en": "Shimanto Shambhar, Dhanmondi 2",
+        "bn": "সীমান্ত সম্ভার, ধানমন্ডি ২"
+      },
+      "cityName": "Dhaka",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 2
+    },
+    {
+      "id": "3b3e2a8a-49d2-42a7-b89d-b170ec54e149",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "NRG",
+      "slug": "shimanto-tower-narayanganj",
+      "name": {
+        "en": "Shimanto Tower, Narayanganj",
+        "bn": "সীমান্ত টাওয়ার, নারায়ণগঞ্জ"
+      },
+      "cityName": "Narayanganj",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 9
+    },
+    {
+      "id": "b6bfb03a-e6ca-402c-a115-02ecef7ed060",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "SKS",
+      "slug": "sks-tower",
+      "name": {
+        "en": "SKS Tower, Mohakhali",
+        "bn": "এসকেএস টাওয়ার, মহাখালী"
+      },
+      "cityName": "Dhaka",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 3
+    },
+    {
+      "id": "07ce0273-2b9f-4563-a02c-bb160284cb3b",
+      "ownerOrgId": "0ab00001-0000-0000-0000-000000000001",
+      "shortCode": "SNY",
+      "slug": "sony-square",
+      "name": {
+        "en": "Sony Square, Mirpur",
+        "bn": "সনি স্কয়ার, মিরপুর"
+      },
+      "cityName": "Dhaka",
+      "type": "cinema",
+      "isActive": true,
+      "cineplexbdLocationId": 4
+    }
+  ]
+}

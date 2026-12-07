@@ -1,0 +1,180 @@
+export const STAR_CINEPLEX_ORG_ID = '0ab00001-0000-0000-0000-000000000001';
+export const API_BASE = 'https://api.kichole.com';
+export const SITE_BASE = 'https://starcineplex.com';
+export const MAX_SEATS_PER_BOOKING = 10;
+
+export interface LocalizedText {
+  en: string;
+  bn?: string;
+}
+
+export interface Venue {
+  id: string;
+  ownerOrgId?: string;
+  shortCode: string;
+  slug: string;
+  name: LocalizedText;
+  cityName: string;
+  type?: string;
+  isActive?: boolean;
+  cineplexbdLocationId?: number;
+}
+
+export interface Movie {
+  id: string;
+  title: LocalizedText;
+  slug: string;
+  posterUrl?: string;
+  bannerUrl?: string;
+  duration?: number;
+  language?: string;
+  genres?: string[];
+  formats?: string[];
+  certificate?: string;
+  isNowShowing?: boolean;
+  isUpcoming?: boolean;
+}
+
+export interface ShowPricing {
+  category: string;
+  price: number; // paisa (BDT * 100)
+}
+
+export interface Showtime {
+  id: string;
+  movieId: string;
+  venueId: string;
+  hallId: string;
+  seatMapId?: string;
+  date: string; // YYYY-MM-DD
+  time: string; // HH:mm
+  language?: string;
+  format: string; // 2D, 3D, etc.
+  status: string; // Selling, SoldOut, Closed, etc.
+  totalSeats: number;
+  availableSeats: number;
+  holdDurationMinutes?: number;
+  pricing: ShowPricing[];
+  priceRange?: {
+    minPaisa: number;
+    maxPaisa: number;
+  };
+  effectiveOnlineSalesCutoffMinutes?: number;
+}
+
+export interface Seat {
+  seatId: string;
+  row: string;
+  column: number;
+  label: string;
+  category: string;
+  status: string; // Available, Locked, Booked
+  lockedUntil?: string | null;
+  onlineLocked?: boolean;
+  width?: number;
+  wheelchair?: boolean;
+  onlineHold?: boolean;
+}
+
+export interface AvailabilityResponse {
+  showId: string;
+  totalSeats: number;
+  availableSeats: number;
+  lockedSeats: number;
+  bookedSeats: number;
+  seats: Seat[];
+}
+
+export type SeatZone = 'middle' | 'back' | 'front' | 'any';
+export type PaymentMethod = 'sslcommerz-banglaqr' | 'sslcommerz';
+
+export interface BookingPreferences {
+  venueId: string;
+  movieId: string;
+  date: string;
+  showId: string;
+  category: string; // 'any' or exact category slug e.g. 'premium', 'semi-recliner'
+  seatCount: number;
+  zone: SeatZone;
+  manualSeatIds: string[];
+  phone: string;
+  paymentMethod: PaymentMethod;
+  maxBudgetBdt: number;
+  autoClickPay: boolean;
+  sniperIntervalSec: number;
+}
+
+export interface ActiveHold {
+  showId: string;
+  ticketId: string;
+  seatIds: string[];
+  expiresAt: string;
+  totalPaisa: number;
+}
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  message: string;
+}
+
+export interface SeatSelectionResult {
+  seats: Seat[];
+  seatIds: string[];
+  totalPaisa: number;
+  strategy: 'manual' | 'contiguous-auto' | 'best-available-fallback';
+  reason: string;
+}
+
+// Extension runtime messaging protocol (strictly validated)
+export type ExtensionMessage =
+  | { type: 'CHECK_AUTH' }
+  | {
+      type: 'EXECUTE_BOOKING';
+      payload: {
+        showId: string;
+        seatIds: string[];
+        phone: string;
+        paymentMethod: PaymentMethod;
+        maxBudgetPaisa: number;
+        autoClickPay: boolean;
+      };
+    }
+  | {
+      type: 'RELEASE_HOLD';
+      payload: {
+        showId: string;
+        ticketId: string;
+        seatIds: string[];
+      };
+    }
+  | {
+      type: 'START_SNIPER';
+      payload: BookingPreferences;
+    }
+  | { type: 'STOP_SNIPER' }
+  | { type: 'GET_SNIPER_STATUS' }
+  | {
+      type: 'CONTENT_AUTO_FILL_CHECKOUT';
+      payload: {
+        phone: string;
+        paymentMethod: PaymentMethod;
+        maxBudgetPaisa: number;
+        autoClickPay: boolean;
+      };
+    };
+
+export interface AuthCheckResponse {
+  ok: boolean;
+  authenticated: boolean;
+  source?: string;
+  error?: string;
+}
+
+export interface BookingExecutionResponse {
+  ok: boolean;
+  hold?: ActiveHold;
+  checkoutNavigated?: boolean;
+  error?: string;
+}

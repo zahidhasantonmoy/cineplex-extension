@@ -1,0 +1,58 @@
+{
+  "capturedAt": "2026-12-07T16:06:07Z",
+  "showId": "af517b58-6747-4f00-be15-b3986a1d3383",
+  "lockSeats": {
+    "endpoint": "POST https://api.kichole.com/inventory/api/shows/af517b58-6747-4f00-be15-b3986a1d3383/lock-seats",
+    "headers": {
+      "authorization": "Bearer <REDACTED_JWT>",
+      "content-type": "application/json",
+      "cookie": "kichole_inv_aff=<REDACTED>"
+    },
+    "request": {
+      "ticketId": "1d354a7e-e972-4883-9f63-7f9b2bbce602",
+      "bookingId": "1d354a7e-e972-4883-9f63-7f9b2bbce602",
+      "seatIds": ["A01"]
+    },
+    "response": {
+      "message": "Seats locked successfully.",
+      "expiresAt": "2026-12-07T16:09:11.3482707Z",
+      "seatLockMinutes": 4,
+      "seatLockSeconds": 240
+    }
+  },
+  "extendLock": {
+    "endpoint": "POST https://api.kichole.com/inventory/api/shows/af517b58-6747-4f00-be15-b3986a1d3383/extend-lock",
+    "headers": {
+      "authorization": "Bearer <REDACTED_JWT>",
+      "content-type": "application/json",
+      "cookie": "kichole_inv_aff=<REDACTED>"
+    },
+    "request": {
+      "ticketId": "1d354a7e-e972-4883-9f63-7f9b2bbce602",
+      "seatIds": ["A01"]
+    },
+    "response": {
+      "extendedUntil": "2026-12-07T16:15:21.4297489Z",
+      "seatsExtended": ["A01"],
+      "failedSeats": []
+    }
+  },
+  "releaseSeats": {
+    "endpoint": "POST https://api.kichole.com/inventory/api/shows/af517b58-6747-4f00-be15-b3986a1d3383/release-seats",
+    "headers": {
+      "authorization": "Bearer <REDACTED_JWT>",
+      "content-type": "application/json",
+      "cookie": "kichole_inv_aff=<REDACTED>"
+    },
+    "request": {
+      "ticketId": "1d354a7e-e972-4883-9f63-7f9b2bbce602",
+      "bookingId": "1d354a7e-e972-4883-9f63-7f9b2bbce602",
+      "seatIds": ["A01"]
+    },
+    "response": {
+      "message": "Seats released.",
+      "count": 1,
+      "bookedReleasedCount": 0
+    }
+  }
+}

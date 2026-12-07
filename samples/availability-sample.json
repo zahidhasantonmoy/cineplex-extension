@@ -1,0 +1,45 @@
+{
+  "capturedAt": "2026-12-07T16:06:07Z",
+  "endpoint": "GET https://api.kichole.com/inventory/api/shows/af517b58-6747-4f00-be15-b3986a1d3383/availability",
+  "response": {
+    "showId": "af517b58-6747-4f00-be15-b3986a1d3383",
+    "totalSeats": 248,
+    "availableSeats": 245,
+    "lockedSeats": 1,
+    "bookedSeats": 2,
+    "seats": [
+      {
+        "seatId": "A01",
+        "row": "A",
+        "column": 24,
+        "label": "A01",
+        "category": "premium",
+        "status": "Available",
+        "lockedUntil": null,
+        "holdReason": null,
+        "holdNotes": null,
+        "holdUntilUtc": null,
+        "onlineLocked": false,
+        "width": 1,
+        "wheelchair": false,
+        "onlineHold": false
+      },
+      {
+        "seatId": "E07",
+        "row": "E",
+        "column": 14,
+        "label": "E07",
+        "category": "semi-recliner",
+        "status": "Locked",
+        "lockedUntil": "2026-12-07T16:09:11.3482707Z",
+        "holdReason": null,
+        "holdNotes": null,
+        "holdUntilUtc": "2026-12-07T16:09:11.3482707Z",
+        "onlineLocked": true,
+        "width": 1,
+        "wheelchair": false,
+        "onlineHold": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,164 @@
+import {
+  API_BASE,
+  STAR_CINEPLEX_ORG_ID,
+  type AvailabilityResponse,
+  type Movie,
+  type Showtime,
+  type Venue,
+} from './types';
+import { isValidUuid } from './validators';
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly retryAfterSec?: number
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+async function fetchJson<T>(
+  url: string,
+  options: { timeoutMs?: number; fetchFn?: typeof fetch } = {}
+): Promise<T> {
+  const { timeoutMs = 12000, fetchFn = fetch } = options;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const res = await fetchFn(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+      },
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const retryHeader = res.headers.get('Retry-After');
+      const retryAfterSec = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
+      throw new ApiError(
+        `API request failed (${res.status}) for ${new URL(url).pathname}`,
+        res.status,
+        Number.isFinite(retryAfterSec) ? retryAfterSec : undefined
+      );
+    }
+
+    return (await res.json()) as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function unwrapArray<T>(data: unknown): T[] {
+  if (Array.isArray(data)) return data as T[];
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    for (const key of ['items', 'data', 'venues', 'movies', 'shows']) {
+      if (Array.isArray(obj[key])) {
+        return obj[key] as T[];
+      }
+    }
+  }
+  return [];
+}
+
+export function getApiBase(): string {
+  if (
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+    (typeof chrome === 'undefined' || !chrome.runtime?.id)
+  ) {
+    return `${window.location.origin}/api-proxy`;
+  }
+  return API_BASE;
+}
+
+export async function fetchVenues(fetchFn: typeof fetch = fetch): Promise<Venue[]> {
+  const raw = await fetchJson<unknown>(`${getApiBase()}/catalog/api/venues`, { fetchFn });
+  return unwrapArray<Venue>(raw)
+    .filter((v) => v && v.isActive !== false)
+    .sort((a, b) => (a.name?.en ?? '').localeCompare(b.name?.en ?? ''));
+}
+
+export async function fetchActiveMovies(fetchFn: typeof fetch = fetch): Promise<Movie[]> {
+  const url = `${getApiBase()}/catalog/api/movies?listing=active&orgId=${STAR_CINEPLEX_ORG_ID}`;
+  const raw = await fetchJson<unknown>(url, { fetchFn });
+  return unwrapArray<Movie>(raw).sort((a, b) =>
+    (a.title?.en ?? '').localeCompare(b.title?.en ?? '')
+  );
+}
+
+export async function fetchShows(
+  params?: { movieId?: string; venueId?: string },
+  fetchFn: typeof fetch = fetch
+): Promise<Showtime[]> {
+  const search = new URLSearchParams();
+  if (params?.movieId && isValidUuid(params.movieId)) {
+    search.set('movieId', params.movieId);
+  }
+  if (params?.venueId && isValidUuid(params.venueId)) {
+    search.set('venueId', params.venueId);
+  }
+  const qs = search.toString();
+  const url = `${getApiBase()}/inventory/api/shows${qs ? `?${qs}` : ''}`;
+  const raw = await fetchJson<unknown>(url, { fetchFn });
+  return unwrapArray<Showtime>(raw);
+}
+
+export async function fetchShowAvailability(
+  showId: string,
+  fetchFn: typeof fetch = fetch
+): Promise<AvailabilityResponse> {
+  if (!isValidUuid(showId)) {
+    throw new ApiError('Invalid showId UUID', 400);
+  }
+  return fetchJson<AvailabilityResponse>(
+    `${getApiBase()}/inventory/api/shows/${showId}/availability`,
+    { fetchFn }
+  );
+}
+
+export async function fetchScheduleWindow(
+  fetchFn: typeof fetch = fetch
+): Promise<{ visibilityHorizonDays: number }> {
+  return fetchJson<{ visibilityHorizonDays: number }>(
+    `${getApiBase()}/ticketing/api/orgs/${STAR_CINEPLEX_ORG_ID}/online-schedule-window`,
+    { fetchFn }
+  );
+}
+
+export function isShowBookable(show: Showtime, now: Date = new Date()): boolean {
+  if (show.status !== 'Selling' || show.availableSeats <= 0) {
+    return false;
+  }
+  const cutoffMin = show.effectiveOnlineSalesCutoffMinutes ?? 60;
+  // Show date/time are in Asia/Dhaka (+06:00)
+  const startIso = `${show.date}T${show.time}:00+06:00`;
+  const startMs = Date.parse(startIso);
+  if (Number.isNaN(startMs)) return true;
+  return now.getTime() < startMs - cutoffMin * 60_000;
+}
+
+export function formatShowTime12h(time24: string): string {
+  const [hStr, mStr] = time24.split(':');
+  const h = Number.parseInt(hStr ?? '0', 10);
+  const m = mStr ?? '00';
+  if (Number.isNaN(h)) return time24;
+  const suffix = h >= 12 ? 'PM' : 'AM';
+  const hour12 = h % 12 === 0 ? 12 : h % 12;
+  return `${hour12}:${m} ${suffix}`;
+}
+
+export function formatDateLabel(dateStr: string): string {
+  const parsed = new Date(`${dateStr}T12:00:00+06:00`);
+  if (Number.isNaN(parsed.getTime())) return dateStr;
+  return parsed.toLocaleDateString('en-US', {
+    weekday: 'short',
+    day: '2-digit',
+    month: 'short',
+    timeZone: 'Asia/Dhaka',
+  });
+}

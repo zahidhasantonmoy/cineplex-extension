@@ -1,0 +1,74 @@
+{
+  "capturedAt": "2026-12-07T16:06:07Z",
+  "authToken": {
+    "endpoint": "GET https://starcineplex.com/api/auth/token",
+    "cookie": "__Host-kc_session=<REDACTED>",
+    "response": {
+      "accessToken": "<REDACTED_JWT>",
+      "source": "pwd_access"
+    }
+  },
+  "checkoutOrderPreviewAction": {
+    "endpoint": "POST https://starcineplex.com/checkout?lang=en",
+    "headers": {
+      "next-action": "403e19e494f3ff70568106b0b521bbcc3489390949",
+      "accept": "text/x-component",
+      "content-type": "text/plain;charset=UTF-8",
+      "cookie": "__Host-kc_session=<REDACTED>"
+    },
+    "requestBody": [
+      {
+        "showId": "af517b58-6747-4f00-be15-b3986a1d3383",
+        "seatIds": ["A01"],
+        "holdExpiresAt": "2026-12-07T16:15:21.4297489Z"
+      }
+    ],
+    "response": {
+      "ok": true,
+      "order": {
+        "orgId": "0ab00001-0000-0000-0000-000000000001",
+        "showId": "af517b58-6747-4f00-be15-b3986a1d3383",
+        "seatIds": ["A01"],
+        "seatLabels": ["A01"],
+        "movieTitle": "Avengers Endgame: Encore",
+        "format": "2D",
+        "venueName": "Bashundhara City Shopping Mall, Panthapath",
+        "hallName": "Hall 2",
+        "showDate": "2026-12-08",
+        "subtotalPaisa": 40000,
+        "totalPaisa": 40000,
+        "expiresAt": "2026-12-07T16:15:21.429Z",
+        "foodTotalPaisa": 0,
+        "foodLines": [],
+        "discounts": []
+      }
+    }
+  },
+  "paymentMethods": {
+    "endpoint": "GET https://api.kichole.com/ticketing/api/payments/methods?orgId=0ab00001-0000-0000-0000-000000000001&inPageQr=true&amountPaisa=40000",
+    "response": {
+      "methods": [
+        {
+          "psp": "sslcommerz",
+          "displayNameEn": "Cards & more",
+          "displayNameBn": "কার্ড ও অন্যান্য",
+          "displayPriority": 10
+        },
+        {
+          "psp": "sslcommerz-banglaqr",
+          "displayNameEn": "Bangla QR",
+          "displayNameBn": "বাংলা কিউআর",
+          "displayPriority": 10
+        }
+      ],
+      "walletTenderEnabled": false,
+      "guestCheckoutEnabled": false
+    }
+  },
+  "checkoutTerms": {
+    "endpoint": "GET https://api.kichole.com/cms/api/checkout-terms/0ab00001-0000-0000-0000-000000000001"
+  },
+  "ticketFoodMenu": {
+    "endpoint": "GET https://api.kichole.com/ticketing/api/payments/ticket-food/menu?showId=af517b58-6747-4f00-be15-b3986a1d3383"
+  }
+}

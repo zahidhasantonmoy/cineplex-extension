@@ -1,0 +1,32 @@
+{
+  "capturedAt": "2026-12-07T16:06:07Z",
+  "endpoint": "GET https://api.kichole.com/catalog/api/movies?listing=active&orgId=0ab00001-0000-0000-0000-000000000001",
+  "sampleMovie": {
+    "id": "72e32e61-bde4-4888-8c02-aebab8296e65",
+    "organizerOrgId": "0ab00001-0000-0000-0000-000000000001",
+    "title": {
+      "en": "Avengers Endgame: Encore",
+      "bn": "অ্যাভেঞ্জার্স এন্ডগেম: এনকোর"
+    },
+    "slug": "avengers-endgame-encore",
+    "synopsis": {
+      "en": "Adrift in space with no food or water, Tony Stark sends a message to Pepper Potts as his oxygen supply starts to dwindle.",
+      "bn": "..."
+    },
+    "posterUrl": "https://cdn.kichole.com/...",
+    "bannerUrl": "https://cdn.kichole.com/...",
+    "trailerUrl": "https://www.youtube.com/watch?v=...",
+    "duration": 183,
+    "releaseDate": "2019-04-26",
+    "localReleaseDate": "2026-12-04",
+    "bdReleaseMode": "encore",
+    "releaseClassification": "foreign",
+    "language": "en",
+    "genres": ["Action", "Adventure", "Sci-Fi"],
+    "certificate": "PG-13",
+    "isNowShowing": true,
+    "isUpcoming": false,
+    "formats": ["2D", "3D"],
+    "tmdbId": 299534
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "capturedAt": "2026-12-07T16:06:07Z",
+  "endpoints": {
+    "listShows": "GET https://api.kichole.com/inventory/api/shows",
+    "getShow": "GET https://api.kichole.com/inventory/api/shows/92fb58d6-f918-49ec-b83a-59b33cb2c819",
+    "scheduleWindow": "GET https://api.kichole.com/ticketing/api/orgs/0ab00001-0000-0000-0000-000000000001/online-schedule-window"
+  },
+  "scheduleWindowResponse": {
+    "visibilityHorizonDays": 2
+  },
+  "sampleShow": {
+    "id": "92fb58d6-f918-49ec-b83a-59b33cb2c819",
+    "movieId": "72e32e61-bde4-4888-8c02-aebab8296e65",
+    "venueId": "8be12859-1385-45b6-89da-46ab8154ea3d",
+    "hallId": "0ed346d1-9031-5032-9193-d77104a89810",
+    "seatMapId": "7c2be860-00bd-502f-9125-9b60f400fa28",
+    "date": "2026-12-07",
+    "time": "11:00",
+    "language": "en",
+    "format": "2D",
+    "status": "Selling",
+    "totalSeats": 248,
+    "availableSeats": 245,
+    "holdDurationMinutes": 2,
+    "runtimeMinutes": 183,
+    "pricing": [
+      {
+        "category": "semi-recliner",
+        "price": 50000
+      },
+      {
+        "category": "premium",
+        "price": 40000
+      }
+    ],
+    "priceRange": {
+      "minPaisa": 40000,
+      "maxPaisa": 50000
+    },
+    "effectiveOnlineSalesCutoffMinutes": 60
+  }
+}
