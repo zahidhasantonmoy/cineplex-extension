@@ -21,10 +21,13 @@ const PAYMENT_HANDOFF_KEY = 'sc_payment_handoff';
 
 const loginWatchTabs = new Set<number>();
 let burstTimerId: ReturnType<typeof setTimeout> | null = null;
+let precisionLaunchTimerId: ReturnType<typeof setTimeout> | null = null;
 let sniperRunningTick = false;
 
 interface ScheduledDropState {
-  targetEpochMs: number;
+  targetEpochMs: number; // target time in Star Cineplex server epoch ms
+  serverOffsetMs: number;
+  prewarmSeconds: number;
   prefs: BookingPreferences;
 }
 
@@ -79,14 +82,42 @@ async function sendToCineplexTab<T>(message: unknown, targetUrl?: string): Promi
 }
 
 function notifyUser(title: string, message: string): void {
-  chrome.notifications.create({
-    type: 'basic',
-    iconUrl: 'icons/icon-128.png',
-    title,
-    message,
-    priority: 2,
-  });
+  // Show Chrome OS desktop notification ONLY when Chrome is minimized or unfocused
+  void chrome.windows
+    .getLastFocused()
+    .then((win) => {
+      if (win?.focused && win.state !== 'minimized') {
+        return; // Chrome is already open & focused — Side Panel alarm/banner handles it
+      }
+      chrome.notifications.create({
+        type: 'basic',
+        iconUrl: 'icons/icon-128.png',
+        title,
+        message,
+        priority: 2,
+        requireInteraction: true,
+      });
+    })
+    .catch(() => {
+      chrome.notifications.create({
+        type: 'basic',
+        iconUrl: 'icons/icon-128.png',
+        title,
+        message,
+        priority: 2,
+        requireInteraction: true,
+      });
+    });
 }
+
+chrome.notifications.onClicked.addListener((notificationId) => {
+  chrome.notifications.clear(notificationId);
+  void chrome.windows.getLastFocused().then((win) => {
+    if (win?.id !== undefined) {
+      void chrome.windows.update(win.id, { focused: true, state: 'normal' }).catch(() => {});
+    }
+  });
+});
 
 async function performLogout(): Promise<{ ok: boolean; error?: string }> {
   try {
@@ -159,10 +190,23 @@ async function stopSniper(): Promise<void> {
 }
 
 async function cancelSchedule(): Promise<void> {
+  if (precisionLaunchTimerId !== null) {
+    clearTimeout(precisionLaunchTimerId);
+    precisionLaunchTimerId = null;
+  }
   await chrome.alarms.clear(PREWARM_ALARM_NAME);
   await chrome.alarms.clear(LAUNCH_ALARM_NAME);
   await chrome.storage.session.remove(SCHEDULE_STATE_KEY);
   await syncKeepAwake();
+}
+
+async function triggerScheduledLaunch(): Promise<void> {
+  const res = await chrome.storage.session.get(SCHEDULE_STATE_KEY);
+  const sched = res[SCHEDULE_STATE_KEY] as ScheduledDropState | undefined;
+  await cancelSchedule();
+  if (!sched) return;
+  notifyUser('Scheduled Drop Started!', 'High-Speed Burst Sniper (2s) is now hunting seats.');
+  await activateSniper({ ...sched.prefs, burstMode: true });
 }
 
 async function runSniperTick(): Promise<void> {
@@ -301,19 +345,25 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 
   if (alarm.name === PREWARM_ALARM_NAME) {
-    void sendToCineplexTab({ type: 'CHECK_AUTH' }).catch(() => {});
-    notifyUser('Drop Launching in 30s', 'Session pre-warmed — Burst Sniper armed!');
+    void checkAuthDirect().catch(() => {});
+    void chrome.storage.session.get(SCHEDULE_STATE_KEY).then((res) => {
+      const sched = res[SCHEDULE_STATE_KEY] as ScheduledDropState | undefined;
+      if (!sched) return;
+      // Arm a millisecond-accurate timer for exact server-time launch (eliminates alarm jitter)
+      const localLaunchAt = sched.targetEpochMs - (sched.serverOffsetMs ?? 0);
+      const remainingMs = Math.max(0, localLaunchAt - Date.now());
+      if (precisionLaunchTimerId !== null) clearTimeout(precisionLaunchTimerId);
+      precisionLaunchTimerId = setTimeout(() => {
+        precisionLaunchTimerId = null;
+        void triggerScheduledLaunch();
+      }, remainingMs);
+    });
+    notifyUser('Drop Pre-Warmed!', 'Session refreshed — millisecond launch timer armed.');
     return;
   }
 
   if (alarm.name === LAUNCH_ALARM_NAME) {
-    void chrome.storage.session.get(SCHEDULE_STATE_KEY).then(async (res) => {
-      const sched = res[SCHEDULE_STATE_KEY] as ScheduledDropState | undefined;
-      await cancelSchedule();
-      if (!sched) return;
-      notifyUser('Scheduled Drop Started!', 'High-Speed Burst Sniper (2s) is now hunting seats.');
-      await activateSniper({ ...sched.prefs, burstMode: true });
-    });
+    void triggerScheduledLaunch();
   }
 });
 
@@ -349,13 +399,87 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
+async function checkAuthDirect(): Promise<{
+  ok: boolean;
+  authenticated: boolean;
+  email?: string;
+  source?: string;
+}> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const fetchToken = () =>
+      fetch(`${SITE_BASE}/api/auth/token`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+
+    // Run /api/auth/token and /api/auth/me in parallel directly from Service Worker (no tab needed!)
+    const [tokenResInitial, meRes] = await Promise.all([
+      fetchToken(),
+      fetch(`${SITE_BASE}/api/auth/me`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }).catch(() => null),
+    ]);
+
+    let tokenRes = tokenResInitial;
+    if (tokenRes.status === 401) {
+      const refreshRes = await fetch(`${SITE_BASE}/api/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }).catch(() => null);
+      if (refreshRes?.ok) {
+        tokenRes = await fetchToken();
+      }
+    }
+
+    if (!tokenRes.ok) {
+      return { ok: true, authenticated: false };
+    }
+
+    const tokenData = (await tokenRes.json().catch(() => ({}))) as {
+      accessToken?: string;
+      source?: string;
+    };
+    if (!tokenData.accessToken) {
+      return { ok: true, authenticated: false };
+    }
+
+    let email: string | undefined;
+    if (meRes?.ok) {
+      const meData = (await meRes.json().catch(() => ({}))) as {
+        user?: { email?: string };
+        email?: string;
+      };
+      email = meData.user?.email ?? meData.email;
+    }
+
+    return { ok: true, authenticated: true, email, source: tokenData.source };
+  } catch {
+    return { ok: true, authenticated: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!isTrustedExtensionSender(sender, chrome.runtime.id)) {
     return false;
   }
 
+  if (message?.type === 'CHECK_AUTH') {
+    void checkAuthDirect().then(sendResponse);
+    return true;
+  }
+
   if (
-    message?.type === 'CHECK_AUTH' ||
     message?.type === 'EXECUTE_BOOKING' ||
     message?.type === 'RELEASE_HOLD' ||
     message?.type === 'SWITCH_QR_TO_CARD'
@@ -398,7 +522,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message?.type === 'START_SNIPER') {
     const prefs = message.payload as BookingPreferences;
-    void activateSniper(prefs)
+    void cancelSchedule()
+      .then(() => activateSniper(prefs))
       .then(() => sendResponse({ ok: true, active: true }))
       .catch((err) =>
         sendResponse({
@@ -432,22 +557,52 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === 'SCHEDULE_DROP') {
-    const { targetEpochMs, prefs } = message.payload as ScheduledDropState;
+    const {
+      targetEpochMs,
+      serverOffsetMs = 0,
+      prewarmSeconds = 30,
+      prefs,
+    } = message.payload as ScheduledDropState;
+    const localLaunchAt = targetEpochMs - serverOffsetMs;
     const now = Date.now();
-    if (!Number.isFinite(targetEpochMs) || targetEpochMs <= now + 3000) {
+    if (!Number.isFinite(localLaunchAt) || localLaunchAt <= now + 3000) {
       sendResponse({ ok: false, error: 'Pick a future launch time (at least 5s from now).' });
       return false;
     }
-    void chrome.storage.session
-      .set({ [SCHEDULE_STATE_KEY]: { targetEpochMs, prefs } })
+    const clampedPrewarm = Math.max(5, Math.min(300, Math.round(prewarmSeconds || 30)));
+    void stopSniper()
+      .then(() =>
+        chrome.storage.session.set({
+          [SCHEDULE_STATE_KEY]: {
+            targetEpochMs,
+            serverOffsetMs,
+            prewarmSeconds: clampedPrewarm,
+            prefs,
+          },
+        })
+      )
       .then(async () => {
+        if (precisionLaunchTimerId !== null) {
+          clearTimeout(precisionLaunchTimerId);
+          precisionLaunchTimerId = null;
+        }
         await chrome.alarms.clear(PREWARM_ALARM_NAME);
         await chrome.alarms.clear(LAUNCH_ALARM_NAME);
-        const prewarmAt = targetEpochMs - 30_000;
+
+        const prewarmAt = localLaunchAt - clampedPrewarm * 1000;
         if (prewarmAt > now + 2000) {
           await chrome.alarms.create(PREWARM_ALARM_NAME, { when: prewarmAt });
+        } else {
+          // Already inside prewarm window: refresh auth now & arm millisecond timer!
+          void checkAuthDirect().catch(() => {});
+          precisionLaunchTimerId = setTimeout(() => {
+            precisionLaunchTimerId = null;
+            void triggerScheduledLaunch();
+          }, Math.max(0, localLaunchAt - Date.now()));
         }
-        await chrome.alarms.create(LAUNCH_ALARM_NAME, { when: targetEpochMs });
+
+        // Backup alarm in case SW sleeps
+        await chrome.alarms.create(LAUNCH_ALARM_NAME, { when: localLaunchAt });
         await syncKeepAwake();
       })
       .then(() => sendResponse({ ok: true, targetEpochMs }))

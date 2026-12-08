@@ -1,8 +1,10 @@
 /**
- * Zero-dependency Web Audio API alert chime for manual Turnstile attention
- * and seat-lock notifications inside the Side Panel.
+ * Zero-dependency Web Audio API alert chime & repeating Loud Alarm Loop
+ * for seat locks, payment handoff (Bangla QR / SSLCommerz), and manual Turnstile attention.
  */
-export function playAlertChime(kind: 'attention' | 'success' = 'attention'): void {
+let activeAlarmTimer: ReturnType<typeof setInterval> | null = null;
+
+export function playAlertChime(kind: 'attention' | 'success' = 'attention', loud = false): void {
   try {
     const AudioCtx =
       window.AudioContext ||
@@ -10,29 +12,49 @@ export function playAlertChime(kind: 'attention' | 'success' = 'attention'): voi
     if (!AudioCtx) return;
 
     const ctx = new AudioCtx();
-    const notes = kind === 'attention' ? [660, 880, 660] : [523.25, 659.25, 783.99];
+    const notes =
+      kind === 'attention' ? [740, 987.77, 740, 987.77] : [587.33, 783.99, 1046.5, 1174.66];
+    const peakGain = loud ? 0.38 : 0.18;
     const now = ctx.currentTime;
 
     notes.forEach((freq, idx) => {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = kind === 'attention' ? 'triangle' : 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.16);
+      osc.type = kind === 'attention' ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.15);
 
-      gain.gain.setValueAtTime(0.001, now + idx * 0.16);
-      gain.gain.exponentialRampToValueAtTime(0.18, now + idx * 0.16 + 0.02);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.16 + 0.14);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.15);
+      gain.gain.exponentialRampToValueAtTime(peakGain, now + idx * 0.15 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.15 + 0.14);
 
       osc.connect(gain);
       gain.connect(ctx.destination);
-      osc.start(now + idx * 0.16);
-      osc.stop(now + idx * 0.16 + 0.15);
+      osc.start(now + idx * 0.15);
+      osc.stop(now + idx * 0.15 + 0.145);
     });
 
     setTimeout(() => {
       void ctx.close().catch(() => {});
-    }, 900);
+    }, 1000);
   } catch {
     // Ignore autoplay or Web Audio restrictions
   }
+}
+
+export function stopAlarmLoop(): void {
+  if (activeAlarmTimer !== null) {
+    clearInterval(activeAlarmTimer);
+    activeAlarmTimer = null;
+  }
+}
+
+export function startAlarmLoop(
+  kind: 'attention' | 'success' = 'success',
+  intervalMs = 3000
+): void {
+  stopAlarmLoop();
+  playAlertChime(kind, true);
+  activeAlarmTimer = setInterval(() => {
+    playAlertChime(kind, true);
+  }, intervalMs);
 }

@@ -143,13 +143,33 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
   );
   if (!termsCheckbox) return;
 
-  // 1. Select preferred payment method radio
+  // 1. Wait explicitly for the target payment method radio (methods load asynchronously!)
   const targetLabel =
     config.paymentMethod === 'sslcommerz-banglaqr' ? /bangla\s*qr/i : /cards\s*&\s*more/i;
-  const radios = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="radio"]'));
-  const targetRadio = radios.find((r) => targetLabel.test(r.textContent ?? ''));
-  if (targetRadio && targetRadio.getAttribute('aria-checked') !== 'true') {
-    targetRadio.click();
+
+  const findTargetRadio = () =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="radio"]')).find((r) =>
+      targetLabel.test(r.textContent ?? '')
+    ) ?? null;
+
+  const targetRadio = await waitForElement<HTMLButtonElement>(findTargetRadio, 10_000);
+  if (targetRadio) {
+    if (targetRadio.getAttribute('aria-checked') !== 'true') {
+      targetRadio.click();
+    }
+    // Wait until React commits aria-checked="true" before proceeding to Pay
+    const confirmed = await waitForElement<HTMLButtonElement>(() => {
+      const el = findTargetRadio();
+      return el && el.getAttribute('aria-checked') === 'true' ? el : null;
+    }, 3_000);
+    if (!confirmed) {
+      // Retry click once if hydration swallowed the first click
+      findTargetRadio()?.click();
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  } else if (config.paymentMethod === 'sslcommerz-banglaqr') {
+    // Never accidentally submit Card payment if user explicitly requested Bangla QR!
+    return;
   }
 
   // 2. Fill phone input ONLY if user provided a valid phone & field is empty
@@ -165,10 +185,16 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
     termsCheckbox.click();
   }
 
-  // 4. Optional auto-click Pay
+  // 4. Optional auto-click Pay (verify selected radio one final time before clicking!)
   if (!config.autoClickPay) return;
 
-  await new Promise((r) => setTimeout(r, 350));
+  await new Promise((r) => setTimeout(r, 400));
+  const finalRadio = findTargetRadio();
+  if (finalRadio && finalRadio.getAttribute('aria-checked') !== 'true') {
+    finalRadio.click();
+    await new Promise((r) => setTimeout(r, 300));
+  }
+
   const payButton =
     document.querySelector<HTMLButtonElement>('button[aria-label^="Pay "]') ??
     Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>

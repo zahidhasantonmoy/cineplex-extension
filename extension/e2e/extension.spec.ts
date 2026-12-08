@@ -95,13 +95,15 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await expect(sidepanel.getByRole('button', { name: /Auto \d+s/i })).toBeVisible();
     await expect(sidepanel.getByRole('button', { name: /Go to Login/i })).toBeVisible();
     await expect(sidepanel.locator('#format-select')).toBeVisible();
-    await expect(sidepanel.locator('#schedule-launch-input')).toBeVisible();
     await expect(sidepanel.locator('#time-window-select')).toBeVisible();
     await expect(sidepanel.locator('#max-budget')).toHaveCount(0);
 
-    // Verify quick preset populates schedule input
+    // Switch to Schedule Later tab and verify quick preset populates schedule input
+    await sidepanel.getByRole('button', { name: /^Schedule Later$/i }).click();
+    await expect(sidepanel.locator('#schedule-launch-input')).toBeVisible();
     await sidepanel.getByRole('button', { name: /\+5 min/i }).click();
     await expect(sidepanel.locator('#schedule-launch-input')).not.toHaveValue('');
+    await sidepanel.getByRole('button', { name: /^Start Now$/i }).click();
 
     // Verify 6-step sequential DOM order with Payment Handoff (Step 6) at the very bottom
     const stepOrder = await sidepanel.evaluate(() =>

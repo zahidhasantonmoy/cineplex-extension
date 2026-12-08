@@ -29,6 +29,7 @@ import {
   Timer,
   Trash2,
   Volume2,
+  VolumeX,
   Zap,
 } from 'lucide-react';
 import {
@@ -39,6 +40,8 @@ import {
   fetchVenues,
   formatDateLabel,
   formatShowTime12h,
+  getServerClockOffsetMs,
+  getServerNowMs,
   isShowBookable,
   matchesTimeWindow,
 } from '../lib/api';
@@ -60,7 +63,7 @@ import {
   type Venue,
 } from '../lib/types';
 import { formatBdt, isValidBdPhone } from '../lib/validators';
-import { playAlertChime } from './audioAlert';
+import { playAlertChime, startAlarmLoop, stopAlarmLoop } from './audioAlert';
 import {
   cancelScheduledDrop,
   checkAuthStatus,
@@ -110,6 +113,7 @@ const DEFAULT_PREFS: BookingPreferences = {
   cascadeFallback: true,
   autoSyncEnabled: true,
   scheduledLaunchAt: '',
+  prewarmSeconds: 30,
   burstMode: true,
 };
 
@@ -138,6 +142,7 @@ export function App() {
 
   const [prefs, setPrefs] = useState<BookingPreferences>(DEFAULT_PREFS);
   const prefsRef = useRef<BookingPreferences>(DEFAULT_PREFS);
+  const venuesRef = useRef<Venue[]>([]);
   const hasHydratedPrefs = useRef(false);
   const paymentSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -168,11 +173,16 @@ export function App() {
     active: false,
     pollCount: 0,
   });
+  const [dropModeTab, setDropModeTab] = useState<'now' | 'schedule'>('now');
   const [scheduledTargetMs, setScheduledTargetMs] = useState<number | null>(null);
   const [paymentHandoff, setPaymentHandoff] = useState<PaymentHandoffState | null>(null);
   const [switchingToCard, setSwitchingToCard] = useState(false);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [activeHold, setActiveHold] = useState<ActiveHold | null>(null);
+  const [alarmBanner, setAlarmBanner] = useState<string | null>(null);
+  const [loudAlarmEnabled, setLoudAlarmEnabled] = useState(true);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [serverClockSynced, setServerClockSynced] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [showSeatMap, setShowSeatMap] = useState(false);
@@ -196,9 +206,8 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!activeHold && !scheduledTargetMs && !paymentHandoff) return;
     const id = setInterval(() => {
-      const now = Date.now();
+      const now = getServerNowMs();
       setNowMs(now);
       if (scheduledTargetMs && now >= scheduledTargetMs) {
         setScheduledTargetMs(null);
@@ -209,7 +218,7 @@ export function App() {
       }
     }, 1000);
     return () => clearInterval(id);
-  }, [activeHold, scheduledTargetMs, paymentHandoff]);
+  }, [scheduledTargetMs]);
 
   useEffect(() => {
     if (hasHydratedPrefs.current) {
@@ -263,17 +272,30 @@ export function App() {
       if (!silent) setLoadingCatalog(true);
       setCatalogError(null);
       try {
+        const needStatic = venuesRef.current.length === 0 || !silent;
+
+        // Fire auth, catalog, shows, and seat availability 100% in parallel!
         const [vList, mList, sList, win] = await Promise.all([
-          fetchVenues(),
+          needStatic ? fetchVenues() : Promise.resolve(venuesRef.current),
           fetchActiveMovies(),
           fetchShows(),
-          fetchScheduleWindow().catch(() => ({ visibilityHorizonDays: 2 })),
+          needStatic
+            ? fetchScheduleWindow().catch(() => ({ visibilityHorizonDays: 2 }))
+            : Promise.resolve(null),
+          refreshAuth(),
+          prefsRef.current.showId
+            ? refreshAvailability(prefsRef.current.showId, silent)
+            : Promise.resolve(),
         ]);
 
+        venuesRef.current = vList;
         setVenues(vList);
         setMovies(mList);
         setShows(sList);
-        setHorizonDays(win.visibilityHorizonDays ?? 2);
+        if (win) setHorizonDays(win.visibilityHorizonDays ?? 2);
+        const clk = getServerClockOffsetMs();
+        setServerOffsetMs(clk.offsetMs);
+        setServerClockSynced(clk.synced);
 
         if (initial && !hasHydratedPrefs.current) {
           const saved = await loadSavedPreferences();
@@ -313,13 +335,6 @@ export function App() {
           });
         }
 
-        await Promise.all([
-          refreshAuth(),
-          prefsRef.current.showId
-            ? refreshAvailability(prefsRef.current.showId, silent)
-            : Promise.resolve(),
-        ]);
-
         setAutoSyncCountdown(AUTO_SYNC_INTERVAL_SEC);
         if (!silent) {
           addLog(
@@ -349,7 +364,10 @@ export function App() {
       setSniperActive(Boolean(s.active));
       if (s.telemetry) setSniperTelemetry(s.telemetry);
     });
-    void getScheduleStatus().then((s) => setScheduledTargetMs(s.targetEpochMs ?? null));
+    void getScheduleStatus().then((s) => {
+      setScheduledTargetMs(s.targetEpochMs ?? null);
+      if (s.targetEpochMs) setDropModeTab('schedule');
+    });
     void getPaymentHandoff().then((p) => setPaymentHandoff(p.handoff ?? null));
   }, [runFullSync]);
 
@@ -368,6 +386,27 @@ export function App() {
     return () => clearInterval(tick);
   }, [prefs.autoSyncEnabled, runFullSync]);
 
+  const triggerLoudAlarm = useCallback(
+    (kind: 'attention' | 'success', reason: string) => {
+      setAlarmBanner(reason);
+      if (loudAlarmEnabled) {
+        startAlarmLoop(kind, 3000);
+      } else {
+        playAlertChime(kind, false);
+      }
+    },
+    [loudAlarmEnabled]
+  );
+
+  const dismissAlarm = useCallback(() => {
+    stopAlarmLoop();
+    setAlarmBanner(null);
+  }, []);
+
+  useEffect(() => {
+    return () => stopAlarmLoop();
+  }, []);
+
   // Listen for live background/content events
   useEffect(() => {
     if (!isExtensionContext()) return;
@@ -375,6 +414,7 @@ export function App() {
       if (message?.type === 'LOGIN_TURNSTILE_READY') {
         setTurnstileStatus('ready');
         setTurnstileNotice(null);
+        dismissAlarm();
         addLog('success', 'Turnstile passed! Auto-clicking Sign In...');
       } else if (message?.type === 'LOGIN_ALERT_TURNSTILE') {
         const note =
@@ -382,12 +422,13 @@ export function App() {
           'Cloudflare Turnstile needs manual verification — solve it and Sign In will auto-submit.';
         setTurnstileStatus('needs_manual');
         setTurnstileNotice(note);
-        playAlertChime('attention');
+        triggerLoudAlarm('attention', 'Turnstile verification needed on /login!');
         addLog('warn', note);
       } else if (message?.type === 'LOGIN_COMPLETED') {
         setTurnstileStatus('idle');
         setTurnstileNotice(null);
         setShowQuickLogin(false);
+        dismissAlarm();
         playAlertChime('success');
         addLog('success', 'Login detected — auto-syncing session & live seats...');
         void runFullSync({ silent: false });
@@ -398,7 +439,12 @@ export function App() {
       } else if (message?.type === 'PAYMENT_HANDOFF_READY' && message.payload) {
         const handoff = message.payload as PaymentHandoffState;
         setPaymentHandoff(handoff);
-        playAlertChime('success');
+        triggerLoudAlarm(
+          'success',
+          handoff.channel === 'banglaqr'
+            ? 'Bangla QR Ready — Scan & Pay Now!'
+            : 'SSLCommerz Link Ready — Complete Payment!'
+        );
         addLog(
           'success',
           handoff.channel === 'banglaqr'
@@ -412,6 +458,7 @@ export function App() {
         const update = message.payload as { status: string };
         setPaymentHandoff((prev) => (prev ? { ...prev, status: update.status } : prev));
         if (update.status === 'Settled') {
+          dismissAlarm();
           playAlertChime('success');
           addLog('success', 'Payment settled! Tickets confirmed.');
         }
@@ -419,7 +466,7 @@ export function App() {
     };
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [addLog, runFullSync]);
+  }, [addLog, dismissAlarm, runFullSync, triggerLoudAlarm]);
 
   const venuesByCity = useMemo(() => {
     const map = new Map<string, Venue[]>();
@@ -698,7 +745,7 @@ export function App() {
       });
       if (res.ok && res.hold) {
         setActiveHold({ ...res.hold, totalPaisa: seatPreview.totalPaisa });
-        playAlertChime('success');
+        triggerLoudAlarm('success', `Seats Locked (${res.hold.seatIds.join(', ')}) — Complete Payment!`);
         addLog('success', `Seats locked! Teleported to /checkout (${res.hold.seatIds.join(', ')}).`);
       } else {
         addLog('error', res.error ?? 'Booking failed.');
@@ -762,6 +809,7 @@ export function App() {
     }
     const res = await startSniper(prefs);
     if (res.ok) {
+      setScheduledTargetMs(null);
       setSniperActive(true);
       addLog(
         'success',
@@ -775,7 +823,7 @@ export function App() {
   };
 
   const setSchedulePreset = (preset: '1m' | '5m' | 'tomorrow10am') => {
-    const d = new Date();
+    const d = new Date(getServerNowMs());
     if (preset === '1m') d.setMinutes(d.getMinutes() + 1);
     else if (preset === '5m') d.setMinutes(d.getMinutes() + 5);
     else {
@@ -797,16 +845,19 @@ export function App() {
       return;
     }
     const targetMs = Date.parse(prefs.scheduledLaunchAt);
-    if (Number.isNaN(targetMs) || targetMs <= Date.now() + 3000) {
-      addLog('error', 'Scheduled launch time must be in the future.');
+    const serverNow = getServerNowMs();
+    if (Number.isNaN(targetMs) || targetMs <= serverNow + 3000) {
+      addLog('error', 'Scheduled launch time must be in the future (server time).');
       return;
     }
-    const res = await scheduleDrop(targetMs, prefs);
+    const prewarmSec = prefs.prewarmSeconds || 30;
+    const res = await scheduleDrop(targetMs, serverOffsetMs, prewarmSec, prefs);
     if (res.ok && res.targetEpochMs) {
+      setSniperActive(false);
       setScheduledTargetMs(res.targetEpochMs);
       addLog(
         'success',
-        `Scheduled Watch & Auto-Book for ${selectedMovie?.title.en ?? 'movie'} at ${new Date(res.targetEpochMs).toLocaleString()} (Keep-Awake ON).`
+        `Scheduled ${selectedMovie?.title.en ?? 'movie'} at ${new Date(res.targetEpochMs).toLocaleTimeString()} server time (pre-warm -${prewarmSec}s · Keep-Awake ON).`
       );
     } else {
       addLog('error', res.error ?? 'Could not schedule drop.');
@@ -1024,6 +1075,22 @@ export function App() {
                 <span>{turnstileNotice}</span>
               </div>
             )}
+          </div>
+        )}
+        {/* Loud Repeating Alarm Banner ("I'm Here" to stop) */}
+        {alarmBanner && (
+          <div className="mt-2.5 flex items-center justify-between gap-2 rounded-xl border border-rose-400 bg-rose-600/25 px-3 py-2 shadow-lg shadow-rose-950/50">
+            <div className="flex min-w-0 items-center gap-2">
+              <Volume2 className="h-4 w-4 shrink-0 animate-bounce text-amber-300" />
+              <span className="truncate text-xs font-bold text-white">{alarmBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={dismissAlarm}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-extrabold text-zinc-950 hover:bg-amber-300"
+            >
+              <VolumeX className="h-3.5 w-3.5" /> I&apos;m Here
+            </button>
           </div>
         )}
       </header>
@@ -1599,104 +1666,216 @@ export function App() {
               className="h-4 w-4 accent-amber-400"
             />
           </div>
+
+          <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2">
+            <div>
+              <p className="text-xs font-medium text-zinc-200">Loud Alarm Loop (every 3s)</p>
+              <p className="text-[10px] text-zinc-400">
+                Rings loudly on seat lock / QR / payment link until you click &ldquo;I&apos;m Here&rdquo;
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => triggerLoudAlarm('success', 'Test Alarm — Click "I\'m Here" to stop')}
+                title="Test Loud Alarm Loop"
+                className="rounded-md border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-medium text-amber-300 hover:border-amber-400"
+              >
+                Test
+              </button>
+              <input
+                id="loud-alarm-toggle"
+                type="checkbox"
+                aria-label="Loud Alarm Loop"
+                checked={loudAlarmEnabled}
+                onChange={(e) => setLoudAlarmEnabled(e.target.checked)}
+                className="h-4 w-4 accent-amber-400"
+              />
+            </div>
+          </div>
         </section>
 
-        {/* STEP 5 — Schedule Drop & Burst Mode (Works for Upcoming & Live Movies) */}
+        {/* STEP 5 — Auto-Book Mode: Start Now vs Schedule Later (Zero Conflict) */}
         <section
           data-step="5"
           className="space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/60 p-3.5"
         >
           <div className="flex items-center justify-between gap-2">
             <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-amber-300 uppercase">
-              <Timer className="h-3.5 w-3.5 text-amber-400" /> 5. Schedule Drop & Burst
+              <Timer className="h-3.5 w-3.5 text-amber-400" /> 5. Auto-Book Mode
             </h2>
             <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
               <Flame className="h-3 w-3" /> 5x 409 Retry
             </span>
           </div>
 
-          <p className="text-[11px] text-zinc-400">
-            Schedule Watch &amp; Auto-Book start time for{' '}
-            <strong className="text-zinc-200">{selectedMovie?.title.en ?? 'selected movie'}</strong>:
-          </p>
-
-          {/* Quick Schedule Presets */}
-          <div className="flex flex-wrap gap-1.5">
+          {/* 2-Tab Mode Switch: Start Now vs Schedule Later */}
+          <div className="grid grid-cols-2 gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
             <button
               type="button"
-              disabled={Boolean(scheduledTargetMs)}
-              onClick={() => setSchedulePreset('1m')}
-              className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
-            >
-              +1 min
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(scheduledTargetMs)}
-              onClick={() => setSchedulePreset('5m')}
-              className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
-            >
-              +5 min
-            </button>
-            <button
-              type="button"
-              disabled={Boolean(scheduledTargetMs)}
-              onClick={() => setSchedulePreset('tomorrow10am')}
-              className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
-            >
-              Tomorrow 10:00 AM
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <input
-              id="schedule-launch-input"
-              type="datetime-local"
-              step="1"
-              value={prefs.scheduledLaunchAt}
-              onChange={(e) => setPrefs((p) => ({ ...p, scheduledLaunchAt: e.target.value }))}
-              disabled={Boolean(scheduledTargetMs)}
-              className="min-w-0 flex-1 rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-amber-400 disabled:opacity-60"
-            />
-            <button
-              type="button"
-              onClick={() => void handleArmSchedule()}
-              className={`shrink-0 rounded-xl px-3 py-2 text-xs font-bold transition ${
-                scheduledTargetMs
-                  ? 'border border-rose-500/50 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30'
-                  : 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
+              onClick={() => setDropModeTab('now')}
+              aria-pressed={dropModeTab === 'now'}
+              className={`rounded-lg py-1.5 text-xs font-semibold transition ${
+                dropModeTab === 'now'
+                  ? 'bg-amber-400 text-zinc-950 shadow'
+                  : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              {scheduledTargetMs ? 'Cancel' : 'Arm Drop'}
+              Start Now
+            </button>
+            <button
+              type="button"
+              onClick={() => setDropModeTab('schedule')}
+              aria-pressed={dropModeTab === 'schedule'}
+              className={`rounded-lg py-1.5 text-xs font-semibold transition ${
+                dropModeTab === 'schedule'
+                  ? 'bg-amber-400 text-zinc-950 shadow'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Schedule Later
             </button>
           </div>
 
-          {scheduledTargetMs && (
-            <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs">
-              <span className="font-medium text-amber-200">
-                Armed (pre-warms 30s early · Awake ON)
-              </span>
-              <span className="font-mono font-bold text-amber-300">
-                {formatCountdown(scheduledTargetMs, nowMs)}
-              </span>
+          {dropModeTab === 'now' ? (
+            <div className="space-y-2.5">
+              <p className="text-[11px] text-zinc-400">
+                Choose polling speed for{' '}
+                <strong className="text-zinc-200">{selectedMovie?.title.en ?? 'movie'}</strong>,
+                then click the button below to start watching immediately:
+              </p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPrefs((p) => ({ ...p, burstMode: true }))}
+                  aria-pressed={prefs.burstMode}
+                  className={`rounded-xl border p-2 text-left transition ${
+                    prefs.burstMode
+                      ? 'border-amber-400 bg-amber-400/10 text-white'
+                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700'
+                  }`}
+                >
+                  <p className="text-xs font-bold">2s Burst</p>
+                  <p className="text-[10px] opacity-75">High-traffic drop day</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPrefs((p) => ({ ...p, burstMode: false }))}
+                  aria-pressed={!prefs.burstMode}
+                  className={`rounded-xl border p-2 text-left transition ${
+                    !prefs.burstMode
+                      ? 'border-amber-400 bg-amber-400/10 text-white'
+                      : 'border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700'
+                  }`}
+                >
+                  <p className="text-xs font-bold">10s Gentle</p>
+                  <p className="text-[10px] opacity-75">Long upcoming watch</p>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {/* Live Server-Synced Clock Badge */}
+              <div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 font-mono text-[10px]">
+                <span className="text-zinc-400">
+                  Server Time:{' '}
+                  <strong className="text-emerald-300">
+                    {new Date(nowMs).toLocaleTimeString('en-US', { hour12: true })}
+                  </strong>
+                </span>
+                <span className={serverClockSynced ? 'text-emerald-400' : 'text-zinc-500'}>
+                  {serverClockSynced
+                    ? `Offset ${serverOffsetMs >= 0 ? '+' : ''}${(serverOffsetMs / 1000).toFixed(1)}s`
+                    : 'Local'}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="prewarm-select" className="text-[11px] font-medium text-zinc-300">
+                  Pre-warm Refresh Before Drop
+                </label>
+                <select
+                  id="prewarm-select"
+                  value={prefs.prewarmSeconds}
+                  disabled={Boolean(scheduledTargetMs)}
+                  onChange={(e) =>
+                    setPrefs((p) => ({
+                      ...p,
+                      prewarmSeconds: Number.parseInt(e.target.value, 10) || 30,
+                    }))
+                  }
+                  className="rounded-lg border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-amber-300 outline-none focus:border-amber-400 disabled:opacity-60"
+                >
+                  <option value={10}>10s before</option>
+                  <option value={15}>15s before</option>
+                  <option value={30}>30s before (Default)</option>
+                  <option value={45}>45s before</option>
+                  <option value={60}>60s before</option>
+                </select>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  disabled={Boolean(scheduledTargetMs)}
+                  onClick={() => setSchedulePreset('1m')}
+                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
+                >
+                  +1 min
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(scheduledTargetMs)}
+                  onClick={() => setSchedulePreset('5m')}
+                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
+                >
+                  +5 min
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(scheduledTargetMs)}
+                  onClick={() => setSchedulePreset('tomorrow10am')}
+                  className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-1 text-[10px] font-medium text-zinc-300 hover:border-amber-400/60 hover:text-amber-300 disabled:opacity-40"
+                >
+                  Tomorrow 10:00 AM
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <input
+                  id="schedule-launch-input"
+                  type="datetime-local"
+                  step="1"
+                  value={prefs.scheduledLaunchAt}
+                  onChange={(e) => setPrefs((p) => ({ ...p, scheduledLaunchAt: e.target.value }))}
+                  disabled={Boolean(scheduledTargetMs)}
+                  className="min-w-0 flex-1 rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 font-mono text-[11px] text-zinc-100 outline-none focus:border-amber-400 disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleArmSchedule()}
+                  className={`shrink-0 rounded-xl px-3 py-2 text-xs font-bold transition ${
+                    scheduledTargetMs
+                      ? 'border border-rose-500/50 bg-rose-600/20 text-rose-200 hover:bg-rose-600/30'
+                      : 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                  }`}
+                >
+                  {scheduledTargetMs ? 'Cancel' : 'Arm Schedule'}
+                </button>
+              </div>
+
+              {scheduledTargetMs && (
+                <div className="flex items-center justify-between rounded-xl border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs">
+                  <span className="font-medium text-amber-200">
+                    Scheduled (pre-warm -{prefs.prewarmSeconds}s · Awake ON)
+                  </span>
+                  <span className="font-mono font-bold text-amber-300">
+                    {formatCountdown(scheduledTargetMs, nowMs)}
+                  </span>
+                </div>
+              )}
             </div>
           )}
-
-          <label className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2 text-[11px] text-zinc-300">
-            <div>
-              <p className="font-medium text-zinc-200">High-Traffic Burst Mode (2s vs 10s Poll)</p>
-              <p className="text-[10px] text-zinc-400">
-                Auto Keep-Awake keeps your PC from sleeping while watching
-              </p>
-            </div>
-            <input
-              id="burst-mode-toggle"
-              type="checkbox"
-              checked={prefs.burstMode}
-              onChange={(e) => setPrefs((p) => ({ ...p, burstMode: e.target.checked }))}
-              className="h-4 w-4 accent-amber-400"
-            />
-          </label>
 
           {/* Live Drop Radar Status */}
           {sniperActive && (

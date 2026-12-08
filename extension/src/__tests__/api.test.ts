@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
+  computeServerOffsetFromHeader,
   fetchShowAvailability,
   fetchVenues,
   formatShowTime12h,
@@ -68,5 +69,15 @@ describe('api client helpers', () => {
     expect(matchesTimeWindow('14:00', 'afternoon')).toBe(true);
     expect(matchesTimeWindow('19:30', 'evening')).toBe(true);
     expect(matchesTimeWindow('19:30', 'any')).toBe(true);
+  });
+
+  it('computes RTT-compensated server clock offset from HTTP Date header', () => {
+    const serverDate = 'Tue, 08 Dec 2026 04:00:02 GMT';
+    const serverMs = Date.parse(serverDate);
+    // Suppose local clock is 1500ms behind server, RTT = 200ms
+    const reqStart = serverMs - 1600;
+    const reqEnd = serverMs - 1400;
+    expect(computeServerOffsetFromHeader(serverDate, reqStart, reqEnd)).toBe(1500);
+    expect(computeServerOffsetFromHeader(null, reqStart, reqEnd)).toBeNull();
   });
 });

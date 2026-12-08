@@ -20,6 +20,29 @@ export class ApiError extends Error {
   }
 }
 
+let lastServerOffsetMs = 0;
+let hasServerClockSync = false;
+
+export function getServerClockOffsetMs(): { offsetMs: number; synced: boolean } {
+  return { offsetMs: lastServerOffsetMs, synced: hasServerClockSync };
+}
+
+export function getServerNowMs(): number {
+  return Date.now() + lastServerOffsetMs;
+}
+
+export function computeServerOffsetFromHeader(
+  dateHeader: string | null,
+  reqStartMs: number,
+  reqEndMs: number
+): number | null {
+  if (!dateHeader) return null;
+  const serverMs = Date.parse(dateHeader);
+  if (Number.isNaN(serverMs)) return null;
+  const midpoint = (reqStartMs + reqEndMs) / 2;
+  return Math.round(serverMs - midpoint);
+}
+
 async function fetchJson<T>(
   url: string,
   options: { timeoutMs?: number; fetchFn?: typeof fetch } = {}
@@ -29,6 +52,7 @@ async function fetchJson<T>(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
+    const reqStartMs = Date.now();
     const res = await fetchFn(url, {
       method: 'GET',
       headers: {
@@ -36,6 +60,17 @@ async function fetchJson<T>(
       },
       signal: controller.signal,
     });
+    const reqEndMs = Date.now();
+
+    const offset = computeServerOffsetFromHeader(
+      res.headers?.get?.('date') ?? null,
+      reqStartMs,
+      reqEndMs
+    );
+    if (offset !== null) {
+      lastServerOffsetMs = offset;
+      hasServerClockSync = true;
+    }
 
     if (!res.ok) {
       const retryHeader = res.headers.get('Retry-After');
@@ -85,17 +120,21 @@ export async function fetchVenues(fetchFn: typeof fetch = fetch): Promise<Venue[
 }
 
 export async function fetchActiveMovies(fetchFn: typeof fetch = fetch): Promise<Movie[]> {
-  // Fetch both active (now showing) and upcoming movies so users can arm drops like Doomsday early
-  const [activeRaw, allRaw] = await Promise.all([
+  // Merge org-scoped active & upcoming listings in parallel so 100% of Now Showing + Coming Soon movies
+  // (e.g. Avengers: Doomsday, Dune: Part Three) are always captured.
+  const [activeRaw, upcomingRaw] = await Promise.all([
     fetchJson<unknown>(
       `${getApiBase()}/catalog/api/movies?listing=active&orgId=${STAR_CINEPLEX_ORG_ID}`,
       { fetchFn }
     ).catch(() => []),
-    fetchJson<unknown>(`${getApiBase()}/catalog/api/movies`, { fetchFn }).catch(() => []),
+    fetchJson<unknown>(
+      `${getApiBase()}/catalog/api/movies?listing=upcoming&orgId=${STAR_CINEPLEX_ORG_ID}`,
+      { fetchFn }
+    ).catch(() => []),
   ]);
 
   const byId = new Map<string, Movie>();
-  for (const m of [...unwrapArray<Movie>(allRaw), ...unwrapArray<Movie>(activeRaw)]) {
+  for (const m of [...unwrapArray<Movie>(upcomingRaw), ...unwrapArray<Movie>(activeRaw)]) {
     if (m?.id) byId.set(m.id, m);
   }
 

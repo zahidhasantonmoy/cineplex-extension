@@ -95,11 +95,13 @@ export async function getSniperStatus(): Promise<{
 
 export async function scheduleDrop(
   targetEpochMs: number,
+  serverOffsetMs: number,
+  prewarmSeconds: number,
   prefs: BookingPreferences
 ): Promise<{ ok: boolean; targetEpochMs?: number; error?: string }> {
   return sendExtensionMessage({
     type: 'SCHEDULE_DROP',
-    payload: { targetEpochMs, prefs },
+    payload: { targetEpochMs, serverOffsetMs, prewarmSeconds, prefs },
   });
 }
 

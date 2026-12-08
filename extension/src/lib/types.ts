@@ -110,6 +110,7 @@ export interface BookingPreferences {
   cascadeFallback: boolean;
   autoSyncEnabled: boolean;
   scheduledLaunchAt: string; // datetime-local string or empty
+  prewarmSeconds: number; // default 30s
   burstMode: boolean;
 }
 
@@ -220,6 +221,8 @@ export type ExtensionMessage =
       type: 'SCHEDULE_DROP';
       payload: {
         targetEpochMs: number;
+        serverOffsetMs: number;
+        prewarmSeconds: number;
         prefs: BookingPreferences;
       };
     }
