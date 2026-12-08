@@ -1,11 +1,17 @@
 import {
   SITE_BASE,
+  type ActiveHold,
+  type AuditEntry,
   type AuthCheckResponse,
   type BookingExecutionResponse,
   type BookingPreferences,
   type ExtensionMessage,
+  type OrderDashboardStats,
+  type OrderStatus,
   type PaymentHandoffState,
+  type ReadinessReport,
   type SniperTelemetry,
+  type StandingOrder,
 } from '../lib/types';
 
 const PREFS_STORAGE_KEY = 'sc_autobooker_prefs_v1';
@@ -28,7 +34,13 @@ export async function sendExtensionMessage<T>(message: ExtensionMessage): Promis
       'Preview mode: load dist/ as an unpacked Chrome Extension to execute live actions.'
     );
   }
-  return (await chrome.runtime.sendMessage(message)) as T;
+  const res = (await chrome.runtime.sendMessage(message)) as T | undefined;
+  if (res === undefined) {
+    throw new Error(
+      'Extension background did not respond. Click Reload (↻) in chrome://extensions and retry.'
+    );
+  }
+  return res;
 }
 
 export async function checkAuthStatus(): Promise<AuthCheckResponse> {
@@ -72,6 +84,22 @@ export async function triggerReleaseHold(
     type: 'RELEASE_HOLD',
     payload,
   });
+}
+
+export async function runReadinessCheck(): Promise<{
+  ok: boolean;
+  report?: ReadinessReport;
+  error?: string;
+}> {
+  return sendExtensionMessage({ type: 'RUN_READINESS_CHECK' });
+}
+
+export function notifyDesktopError(title: string, message: string): void {
+  if (!isExtensionContext()) return;
+  void sendExtensionMessage({
+    type: 'NOTIFY_USER',
+    payload: { title, message },
+  }).catch(() => {});
 }
 
 export async function startSniper(
@@ -147,6 +175,80 @@ export async function triggerSwitchQrToCard(payload: {
     type: 'SWITCH_QR_TO_CARD',
     payload,
   });
+}
+
+export async function getOrdersState(): Promise<{
+  ok: boolean;
+  orders: StandingOrder[];
+  globalPaused: boolean;
+  activeHold: ActiveHold | null;
+  audit: AuditEntry[];
+  stats?: OrderDashboardStats;
+}> {
+  if (!isExtensionContext()) {
+    return { ok: true, orders: [], globalPaused: false, activeHold: null, audit: [] };
+  }
+  return sendExtensionMessage({ type: 'GET_ORDERS_STATE' });
+}
+
+export async function saveStandingOrder(
+  order: StandingOrder
+): Promise<{ ok: boolean; orders?: StandingOrder[] }> {
+  if (!isExtensionContext()) return { ok: true, orders: [order] };
+  return sendExtensionMessage({ type: 'SAVE_STANDING_ORDER', payload: order });
+}
+
+export async function setStandingOrderStatus(
+  orderId: string,
+  status: OrderStatus,
+  reason?: string
+): Promise<{ ok: boolean; orders?: StandingOrder[] }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'SET_ORDER_STATUS', payload: { orderId, status, reason } });
+}
+
+export async function deleteStandingOrder(
+  orderId: string
+): Promise<{ ok: boolean; orders?: StandingOrder[] }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'DELETE_STANDING_ORDER', payload: { orderId } });
+}
+
+export async function setGlobalPause(paused: boolean): Promise<{ ok: boolean; paused?: boolean }> {
+  if (!isExtensionContext()) return { ok: true, paused };
+  return sendExtensionMessage({ type: 'SET_GLOBAL_PAUSE', payload: { paused } });
+}
+
+export async function confirmOwnerReceipt(
+  orderId?: string,
+  txnId?: string
+): Promise<{ ok: boolean }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'CONFIRM_OWNER_RECEIPT', payload: { orderId, txnId } });
+}
+
+export async function clearAuditHistory(): Promise<{ ok: boolean }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'CLEAR_AUDIT_HISTORY' });
+}
+
+export async function runOrdersNow(): Promise<{ ok: boolean }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'RUN_ORDERS_NOW' });
+}
+
+export async function openOrFocusSite(): Promise<{ ok: boolean }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'OPEN_OR_FOCUS_SITE' });
+}
+
+export async function proceedToCheckout(payload: {
+  phone: string;
+  paymentMethod: BookingPreferences['paymentMethod'];
+  autoClickPay: boolean;
+}): Promise<{ ok: boolean }> {
+  if (!isExtensionContext()) return { ok: true };
+  return sendExtensionMessage({ type: 'PROCEED_TO_CHECKOUT', payload });
 }
 
 export function openLoginTab(): void {

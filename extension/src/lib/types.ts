@@ -20,6 +20,13 @@ export interface Venue {
   cineplexbdLocationId?: number;
 }
 
+export interface Hall {
+  id: string;
+  venueId: string;
+  name: LocalizedText;
+  totalSeats?: number;
+}
+
 export interface Movie {
   id: string;
   title: LocalizedText;
@@ -90,6 +97,76 @@ export type PaymentMethod = 'sslcommerz-banglaqr' | 'sslcommerz';
 export type TimeWindow = 'any' | 'morning' | 'afternoon' | 'evening';
 export type ShowFormat = 'any' | '2D' | '3D';
 
+export type OrderStatus =
+  | 'active'
+  | 'paused'
+  | 'held'
+  | 'confirmed_paid'
+  | 'cancelled'
+  | 'expired'
+  | 'needs_review';
+
+export interface StandingOrder {
+  id: string;
+  label: string;
+  titleQuery: string;
+  movieId: string;
+  venueId: string;
+  backupVenueIds: string[];
+  date: string;
+  timeWindow: TimeWindow;
+  preferredFormat: ShowFormat;
+  hallFilter: string; // '' = any hall
+  category: string;
+  seatCount: number;
+  zone: SeatZone;
+  allowNonContiguous: boolean;
+  fallbackToAnyCategory: boolean;
+  cascadeFallback: boolean;
+  maxTotalPaisa: number; // 0 = no cap
+  paymentMethod: PaymentMethod;
+  phone: string;
+  autoClickPay: boolean;
+  dryRun: boolean;
+  forceDomMode?: boolean;
+  status: OrderStatus;
+  expiresAt?: string; // ISO timestamp
+  statusReason?: string;
+  ambiguityCandidates?: Array<{ id: string; title: string }>;
+  hold?: ActiveHold;
+  txnId?: string;
+  lastAttemptKey?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'success' | 'warn' | 'error';
+  orderId?: string;
+  action: string;
+  message: string;
+}
+
+export interface ExecutionLease {
+  owner: string;
+  orderId: string;
+  idempotencyKey: string;
+  acquiredAt: number;
+  expiresAt: number;
+}
+
+export interface OrderDashboardStats {
+  active: number;
+  paused: number;
+  held: number;
+  confirmedPaid: number;
+  needsReview: number;
+  expiredOrCancelled: number;
+  globalPaused: boolean;
+}
+
 export interface BookingPreferences {
   venueId: string;
   backupVenueIds: string[];
@@ -98,9 +175,12 @@ export interface BookingPreferences {
   showId: string;
   preferredFormat: ShowFormat;
   timeWindow: TimeWindow;
+  hallFilter: string;
   category: string; // 'any' or exact category slug e.g. 'premium', 'semi-recliner'
   seatCount: number;
   zone: SeatZone;
+  allowNonContiguous: boolean;
+  maxTotalBdt: number;
   manualSeatIds: string[];
   phone: string;
   paymentMethod: PaymentMethod;
@@ -112,6 +192,11 @@ export interface BookingPreferences {
   scheduledLaunchAt: string; // datetime-local string or empty
   prewarmSeconds: number; // default 30s
   burstMode: boolean;
+  forceDomMode?: boolean;
+  titleKeyword?: string; // upcoming-title fallback keyword
+  formatPriority?: string[]; // ranked formats, e.g. ['IMAX','ATMOS','2D']
+  dateMode?: 'exact' | 'any-open' | 'weekend';
+  burstUntilMs?: number; // after this epoch, burst relaxes to 10s polling
 }
 
 export interface PaymentHandoffState {
@@ -153,7 +238,13 @@ export interface SeatSelectionResult {
   seats: Seat[];
   seatIds: string[];
   totalPaisa: number;
-  strategy: 'manual' | 'contiguous-auto' | 'best-available-fallback' | 'category-fallback';
+  strategy:
+    | 'manual'
+    | 'contiguous-auto'
+    | 'best-available-fallback'
+    | 'category-fallback'
+    | 'split-requires-confirmation';
+  requiresConfirmation?: boolean;
   reason: string;
 }
 
@@ -186,11 +277,15 @@ export type ExtensionMessage =
         phone: string;
         paymentMethod: PaymentMethod;
         autoClickPay: boolean;
+        forceDomMode?: boolean;
+        requireConfirmBeforeCheckout?: boolean;
+        maxTotalPaisa?: number;
         retryOptions?: {
           count: number;
           category: string;
           zone: SeatZone;
           fallbackToAnyCategory: boolean;
+          allowNonContiguous?: boolean;
           pricing: ShowPricing[];
         };
       };
@@ -241,7 +336,68 @@ export type ExtensionMessage =
         phone?: string;
       };
     }
-  | { type: 'SNIPER_TELEMETRY'; payload: SniperTelemetry };
+  | { type: 'SNIPER_TELEMETRY'; payload: SniperTelemetry }
+  | { type: 'GET_ORDERS_STATE' }
+  | { type: 'SAVE_STANDING_ORDER'; payload: StandingOrder }
+  | { type: 'SET_ORDER_STATUS'; payload: { orderId: string; status: OrderStatus; reason?: string } }
+  | { type: 'DELETE_STANDING_ORDER'; payload: { orderId: string } }
+  | { type: 'SET_GLOBAL_PAUSE'; payload: { paused: boolean } }
+  | { type: 'CONFIRM_OWNER_RECEIPT'; payload: { orderId?: string; txnId?: string } }
+  | { type: 'CLEAR_AUDIT_HISTORY' }
+  | { type: 'RUN_ORDERS_NOW' }
+  | { type: 'OPEN_OR_FOCUS_SITE' }
+  | {
+      type: 'PROCEED_TO_CHECKOUT';
+      payload: {
+        phone: string;
+        paymentMethod: PaymentMethod;
+        autoClickPay: boolean;
+      };
+    }
+  | {
+      type: 'SPLIT_CONFIRM_REQUIRED';
+      payload: {
+        hold: ActiveHold;
+        reason: string;
+      };
+    }
+  | {
+      type: 'DOM_HUD_EVENT';
+      payload: {
+        mode: 'api' | 'dom';
+        step: string;
+        detail: string;
+      };
+    }
+  | { type: 'RUN_READINESS_CHECK' }
+  | {
+      type: 'RUNTIME_ERROR';
+      payload: {
+        title: string;
+        message: string;
+        source?: 'background' | 'content' | 'checkout' | 'sniper' | 'auth' | 'payment';
+        notify?: boolean;
+      };
+    }
+  | {
+      type: 'NOTIFY_USER';
+      payload: {
+        title: string;
+        message: string;
+      };
+    };
+
+export interface ReadinessCheckItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface ReadinessReport {
+  ok: boolean;
+  items: ReadinessCheckItem[];
+}
 
 export interface AuthCheckResponse {
   ok: boolean;
@@ -255,5 +411,7 @@ export interface BookingExecutionResponse {
   ok: boolean;
   hold?: ActiveHold;
   checkoutNavigated?: boolean;
+  domFallbackReason?: string;
+  requiresConfirmation?: boolean;
   error?: string;
 }

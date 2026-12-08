@@ -30,10 +30,12 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  X,
   Zap,
 } from 'lucide-react';
 import {
   fetchActiveMovies,
+  fetchHalls,
   fetchScheduleWindow,
   fetchShowAvailability,
   fetchShows,
@@ -50,15 +52,19 @@ import {
   MAX_SEATS_PER_BOOKING,
   type ActiveHold,
   type ActivityLogEntry,
+  type AuditEntry,
   type AvailabilityResponse,
   type BookingPreferences,
+  type Hall,
   type Movie,
   type PaymentHandoffState,
   type PaymentMethod,
+  type ReadinessReport,
   type SeatZone,
   type ShowFormat,
   type Showtime,
   type SniperTelemetry,
+  type StandingOrder,
   type TimeWindow,
   type Venue,
 } from '../lib/types';
@@ -67,16 +73,23 @@ import { playAlertChime, startAlarmLoop, stopAlarmLoop } from './audioAlert';
 import {
   cancelScheduledDrop,
   checkAuthStatus,
+  clearAuditHistory,
   clearPaymentHandoff,
   clearSavedCredentials,
+  confirmOwnerReceipt,
   focusTab,
+  getOrdersState,
   getPaymentHandoff,
   getScheduleStatus,
   getSniperStatus,
   isExtensionContext,
   loadCredentials,
   loadSavedPreferences,
+  notifyDesktopError,
   openLoginTab,
+  openOrFocusSite,
+  proceedToCheckout,
+  runReadinessCheck,
   saveCredentials,
   savePreferences,
   scheduleDrop,
@@ -101,9 +114,12 @@ const DEFAULT_PREFS: BookingPreferences = {
   showId: '',
   preferredFormat: 'any',
   timeWindow: 'any',
+  hallFilter: '',
   category: 'any',
   seatCount: 2,
   zone: 'middle',
+  allowNonContiguous: false,
+  maxTotalBdt: 0,
   manualSeatIds: [],
   phone: '',
   paymentMethod: 'sslcommerz-banglaqr',
@@ -115,6 +131,7 @@ const DEFAULT_PREFS: BookingPreferences = {
   scheduledLaunchAt: '',
   prewarmSeconds: 30,
   burstMode: true,
+  forceDomMode: false,
 };
 
 function formatCountdown(targetMs: number, nowMs: number): string {
@@ -135,6 +152,7 @@ function toDatetimeLocalValue(date: Date): string {
 
 export function App() {
   const [venues, setVenues] = useState<Venue[]>([]);
+  const [halls, setHalls] = useState<Hall[]>([]);
   const [movies, setMovies] = useState<Movie[]>([]);
   const [shows, setShows] = useState<Showtime[]>([]);
   const [horizonDays, setHorizonDays] = useState<number>(2);
@@ -143,6 +161,7 @@ export function App() {
   const [prefs, setPrefs] = useState<BookingPreferences>(DEFAULT_PREFS);
   const prefsRef = useRef<BookingPreferences>(DEFAULT_PREFS);
   const venuesRef = useRef<Venue[]>([]);
+  const hallsRef = useRef<Hall[]>([]);
   const hasHydratedPrefs = useRef(false);
   const paymentSectionRef = useRef<HTMLDivElement | null>(null);
 
@@ -179,6 +198,10 @@ export function App() {
   const [switchingToCard, setSwitchingToCard] = useState(false);
   const [bookingBusy, setBookingBusy] = useState(false);
   const [activeHold, setActiveHold] = useState<ActiveHold | null>(null);
+  const [splitConfirm, setSplitConfirm] = useState<{
+    hold: ActiveHold;
+    reason: string;
+  } | null>(null);
   const [alarmBanner, setAlarmBanner] = useState<string | null>(null);
   const [loudAlarmEnabled, setLoudAlarmEnabled] = useState(true);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
@@ -188,6 +211,18 @@ export function App() {
   const [showSeatMap, setShowSeatMap] = useState(false);
   const [showLogs, setShowLogs] = useState(false);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
+  const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
+  const [readinessBusy, setReadinessBusy] = useState(false);
+  const [errorAlert, setErrorAlert] = useState<{
+    id: string;
+    title: string;
+    message: string;
+    timestamp: string;
+  } | null>(null);
+
+  // Persistent Redacted Audit History & Active Hold sync
+  const [orders, setOrders] = useState<StandingOrder[]>([]);
+  const [auditHistory, setAuditHistory] = useState<AuditEntry[]>([]);
 
   useEffect(() => {
     prefsRef.current = prefs;
@@ -204,6 +239,31 @@ export function App() {
       ...prev.slice(0, 39),
     ]);
   }, []);
+
+  const reportError = useCallback(
+    (
+      title: string,
+      message: string,
+      options: { notify?: boolean; chime?: boolean } = {}
+    ) => {
+      const { notify = true, chime = true } = options;
+      const timestamp = new Date().toLocaleTimeString('en-US', { hour12: false });
+      setErrorAlert({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        message,
+        timestamp,
+      });
+      addLog('error', `${title}: ${message}`);
+      if (chime) {
+        playAlertChime('attention');
+      }
+      if (notify) {
+        notifyDesktopError(title, message);
+      }
+    },
+    [addLog]
+  );
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -226,17 +286,54 @@ export function App() {
     }
   }, [prefs]);
 
+  const triggerLoudAlarm = useCallback(
+    (kind: 'attention' | 'success', reason: string) => {
+      setAlarmBanner(reason);
+      if (loudAlarmEnabled) {
+        startAlarmLoop(kind, 3000);
+      } else {
+        playAlertChime(kind, false);
+      }
+    },
+    [loudAlarmEnabled]
+  );
+
+  const dismissAlarm = useCallback(() => {
+    stopAlarmLoop();
+    setAlarmBanner(null);
+  }, []);
+
+  useEffect(() => {
+    return () => stopAlarmLoop();
+  }, []);
+
+  const reauthAlertedRef = useRef(false);
+
   const refreshAuth = useCallback(async () => {
     const res = await checkAuthStatus();
     setAuthState(res.authenticated ? 'authenticated' : 'unauthenticated');
     setAuthEmail(res.email);
     if (res.authenticated) {
+      reauthAlertedRef.current = false;
       setTurnstileStatus('idle');
       setTurnstileNotice(null);
       setShowQuickLogin(false);
+    } else if (
+      !reauthAlertedRef.current &&
+      isExtensionContext() &&
+      (scheduledTargetMs || orders.some((o) => o.status === 'active'))
+    ) {
+      reauthAlertedRef.current = true;
+      triggerLoudAlarm('attention', 'JWT Session Expired — Opening /login...');
+      addLog('warn', 'Session expired while drop is armed — opening /login!');
+      if (loginEmail.trim() && loginPassword) {
+        void triggerQuickLogin({ email: loginEmail.trim(), password: loginPassword });
+      } else {
+        openLoginTab();
+      }
     }
     return res.authenticated;
-  }, []);
+  }, [scheduledTargetMs, orders, triggerLoudAlarm, addLog, loginEmail, loginPassword]);
 
   const refreshAvailability = useCallback(
     async (showId: string, silent = false) => {
@@ -257,7 +354,11 @@ export function App() {
       } catch (err) {
         if (!silent) {
           setAvailability(null);
-          addLog('warn', err instanceof Error ? err.message : 'Failed to load seat map.');
+          reportError(
+            'Seat Map Load Failed',
+            err instanceof Error ? err.message : 'Failed to load seat map.',
+            { notify: false, chime: false }
+          );
         }
       } finally {
         if (!silent) setLoadingSeats(false);
@@ -274,9 +375,10 @@ export function App() {
       try {
         const needStatic = venuesRef.current.length === 0 || !silent;
 
-        // Fire auth, catalog, shows, and seat availability 100% in parallel!
-        const [vList, mList, sList, win] = await Promise.all([
+        // Fire auth, catalog, halls, shows, and seat availability 100% in parallel!
+        const [vList, hList, mList, sList, win] = await Promise.all([
           needStatic ? fetchVenues() : Promise.resolve(venuesRef.current),
+          needStatic ? fetchHalls().catch(() => hallsRef.current) : Promise.resolve(hallsRef.current),
           fetchActiveMovies(),
           fetchShows(),
           needStatic
@@ -289,7 +391,9 @@ export function App() {
         ]);
 
         venuesRef.current = vList;
+        hallsRef.current = hList;
         setVenues(vList);
+        setHalls(hList);
         setMovies(mList);
         setShows(sList);
         if (win) setHorizonDays(win.visibilityHorizonDays ?? 2);
@@ -345,7 +449,7 @@ export function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to load live Star Cineplex catalog.';
         setCatalogError(msg);
-        if (!silent) addLog('error', msg);
+        if (!silent) reportError('Catalog Sync Failed', msg, { notify: false, chime: false });
       } finally {
         if (!silent) setLoadingCatalog(false);
       }
@@ -353,13 +457,27 @@ export function App() {
     [addLog, refreshAuth, refreshAvailability]
   );
 
+  const refreshOrders = useCallback(async () => {
+    const res = await getOrdersState();
+    if (res.ok) {
+      setOrders(res.orders ?? []);
+      if (res.audit) setAuditHistory(res.audit);
+      if (res.activeHold) setActiveHold(res.activeHold);
+    }
+  }, []);
+
+  const didMountRef = useRef(false);
   useEffect(() => {
+    if (didMountRef.current) return;
+    didMountRef.current = true;
+    void openOrFocusSite();
     void loadCredentials().then((c) => {
       setLoginEmail(c.email);
       setLoginPassword(c.password);
       setRememberCreds(c.rememberLocally);
     });
     void runFullSync({ initial: true });
+    void refreshOrders();
     void getSniperStatus().then((s) => {
       setSniperActive(Boolean(s.active));
       if (s.telemetry) setSniperTelemetry(s.telemetry);
@@ -369,7 +487,22 @@ export function App() {
       if (s.targetEpochMs) setDropModeTab('schedule');
     });
     void getPaymentHandoff().then((p) => setPaymentHandoff(p.handoff ?? null));
-  }, [runFullSync]);
+  }, [runFullSync, refreshOrders]);
+
+  // Live storage sync so background Standing Order updates reflect immediately in Dashboard
+  useEffect(() => {
+    if (!isExtensionContext() || !chrome.storage?.onChanged) return;
+    const onChanged = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (
+        area === 'local' &&
+        (changes.sc_standing_orders_v1 || changes.sc_active_hold_v1 || changes.sc_global_paused_v1)
+      ) {
+        void refreshOrders();
+      }
+    };
+    chrome.storage.onChanged.addListener(onChanged);
+    return () => chrome.storage.onChanged.removeListener(onChanged);
+  }, [refreshOrders]);
 
   // 10-second Auto-Sync loop
   useEffect(() => {
@@ -385,27 +518,6 @@ export function App() {
     }, 1000);
     return () => clearInterval(tick);
   }, [prefs.autoSyncEnabled, runFullSync]);
-
-  const triggerLoudAlarm = useCallback(
-    (kind: 'attention' | 'success', reason: string) => {
-      setAlarmBanner(reason);
-      if (loudAlarmEnabled) {
-        startAlarmLoop(kind, 3000);
-      } else {
-        playAlertChime(kind, false);
-      }
-    },
-    [loudAlarmEnabled]
-  );
-
-  const dismissAlarm = useCallback(() => {
-    stopAlarmLoop();
-    setAlarmBanner(null);
-  }, []);
-
-  useEffect(() => {
-    return () => stopAlarmLoop();
-  }, []);
 
   // Listen for live background/content events
   useEffect(() => {
@@ -454,6 +566,18 @@ export function App() {
         setTimeout(() => {
           paymentSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
         }, 120);
+      } else if (message?.type === 'SPLIT_CONFIRM_REQUIRED' && message.payload) {
+        const data = message.payload as { hold: ActiveHold; reason: string };
+        setActiveHold(data.hold);
+        setSplitConfirm(data);
+        triggerLoudAlarm(
+          'attention',
+          `Split Seats Locked (${data.hold.seatIds.join(', ')}) — Confirm Payment?`
+        );
+        addLog('warn', `Split seats locked (${data.hold.seatIds.join(', ')}) — awaiting confirmation.`);
+      } else if (message?.type === 'DOM_HUD_EVENT' && message.payload) {
+        const ev = message.payload as { mode: 'api' | 'dom'; step: string; detail: string };
+        addLog(ev.mode === 'dom' ? 'warn' : 'info', `[${ev.mode.toUpperCase()}] ${ev.step}: ${ev.detail}`);
       } else if (message?.type === 'PAYMENT_STATUS_UPDATE' && message.payload) {
         const update = message.payload as { status: string };
         setPaymentHandoff((prev) => (prev ? { ...prev, status: update.status } : prev));
@@ -461,12 +585,25 @@ export function App() {
           dismissAlarm();
           playAlertChime('success');
           addLog('success', 'Payment settled! Tickets confirmed.');
+        } else if (['Failed', 'Expired', 'Cancelled'].includes(update.status)) {
+          reportError(
+            `Payment ${update.status}`,
+            `Payment status changed to ${update.status}. Release or retry if needed.`,
+            { notify: false, chime: true }
+          );
         }
+      } else if (message?.type === 'RUNTIME_ERROR' && message.payload) {
+        const err = message.payload as { title?: string; message?: string };
+        reportError(
+          err.title ?? 'Extension Error',
+          err.message ?? 'An unexpected error occurred.',
+          { notify: false, chime: true }
+        );
       }
     };
     chrome.runtime.onMessage.addListener(listener);
     return () => chrome.runtime.onMessage.removeListener(listener);
-  }, [addLog, dismissAlarm, runFullSync, triggerLoudAlarm]);
+  }, [addLog, dismissAlarm, reportError, runFullSync, triggerLoudAlarm]);
 
   const venuesByCity = useMemo(() => {
     const map = new Map<string, Venue[]>();
@@ -551,26 +688,28 @@ export function App() {
   }, [showsForMovieAndBranch]);
 
   useEffect(() => {
+    // Only auto-default to first available date if user hasn't picked a custom future date
     if (availableDates.length === 0) {
-      if (prefs.date) setPrefs((p) => ({ ...p, date: '', showId: '', manualSeatIds: [] }));
+      if (prefs.showId) setPrefs((p) => ({ ...p, showId: '', manualSeatIds: [] }));
       return;
     }
-    if (!availableDates.some((d) => d.date === prefs.date)) {
+    if (!prefs.date) {
       setPrefs((p) => ({ ...p, date: availableDates[0].date, showId: '', manualSeatIds: [] }));
     }
-  }, [availableDates, prefs.date]);
+  }, [availableDates, prefs.date, prefs.showId]);
 
   const showsForDate = useMemo(() => {
     return showsForMovieAndBranch
       .filter(
         (s) =>
-          s.date === prefs.date &&
+          (!prefs.date || s.date === prefs.date) &&
           matchesTimeWindow(s.time, prefs.timeWindow) &&
           (prefs.preferredFormat === 'any' ||
-            s.format.toUpperCase() === prefs.preferredFormat.toUpperCase())
+            s.format.toUpperCase() === prefs.preferredFormat.toUpperCase()) &&
+          (!prefs.hallFilter || s.hallId === prefs.hallFilter)
       )
       .sort((a, b) => a.time.localeCompare(b.time));
-  }, [showsForMovieAndBranch, prefs.date, prefs.timeWindow, prefs.preferredFormat]);
+  }, [showsForMovieAndBranch, prefs.date, prefs.timeWindow, prefs.preferredFormat, prefs.hallFilter]);
 
   useEffect(() => {
     if (showsForDate.length === 0) {
@@ -611,6 +750,8 @@ export function App() {
       zone: prefs.zone,
       manualSeatIds: prefs.manualSeatIds,
       fallbackToAnyCategory: prefs.fallbackToAnyCategory,
+      allowNonContiguous: prefs.allowNonContiguous,
+      allowSplitWithConfirm: !prefs.allowNonContiguous,
     });
   }, [
     availability,
@@ -620,12 +761,19 @@ export function App() {
     prefs.zone,
     prefs.manualSeatIds,
     prefs.fallbackToAnyCategory,
+    prefs.allowNonContiguous,
   ]);
 
   const trimmedPhone = prefs.phone.trim();
   const phoneValid = trimmedPhone === '' || isValidBdPhone(trimmedPhone);
+  const maxTotalPaisa = prefs.maxTotalBdt > 0 ? Math.round(prefs.maxTotalBdt * 100) : 0;
+  const withinPriceCap = !maxTotalPaisa || !seatPreview || seatPreview.totalPaisa <= maxTotalPaisa;
   const hasBookableShowNow = Boolean(
-    selectedShow && isShowBookable(selectedShow) && seatPreview && seatPreview.seatIds.length > 0
+    selectedShow &&
+      isShowBookable(selectedShow) &&
+      seatPreview &&
+      seatPreview.seatIds.length > 0 &&
+      withinPriceCap
   );
 
   const handleToggleBackupBranch = (venueId: string) => {
@@ -690,12 +838,13 @@ export function App() {
         password: loginPassword,
       });
       if (!res.ok) {
-        addLog('error', res.error ?? 'Quick login failed.');
+        reportError('Quick Login Failed', res.error ?? 'Quick login failed.');
       } else {
+        setErrorAlert(null);
         addLog('info', 'Credentials filled — will auto-click Sign In once Turnstile passes.');
       }
     } catch (err) {
-      addLog('error', err instanceof Error ? err.message : 'Quick login failed.');
+      reportError('Quick Login Failed', err instanceof Error ? err.message : 'Quick login failed.');
     } finally {
       setQuickLoginBusy(false);
     }
@@ -707,22 +856,38 @@ export function App() {
     try {
       const res = await triggerLogout();
       if (res.ok) {
+        setErrorAlert(null);
         setAuthState('unauthenticated');
         setAuthEmail(undefined);
         setShowQuickLogin(true);
         addLog('success', 'Logged out cleanly (session cookies cleared).');
       } else {
-        addLog('error', res.error ?? 'Logout failed.');
+        reportError('Logout Failed', res.error ?? 'Logout failed.');
       }
     } catch (err) {
-      addLog('error', err instanceof Error ? err.message : 'Logout failed.');
+      reportError('Logout Failed', err instanceof Error ? err.message : 'Logout failed.');
     } finally {
       setLogoutBusy(false);
     }
   };
 
   const handleInstantBook = async () => {
-    if (!selectedShow || !seatPreview) return;
+    if (!phoneValid) {
+      reportError('Invalid Phone Number', 'Enter a valid BD phone (01[3-9]XXXXXXXX) or leave blank.');
+      return;
+    }
+    if (!selectedShow || !seatPreview) {
+      reportError('Cannot Lock & Checkout', 'Select a valid showtime and available seats first.');
+      return;
+    }
+    if (activeHold && Date.parse(activeHold.expiresAt) > nowMs) {
+      reportError(
+        'Active Hold Exists',
+        `Seats ${activeHold.seatIds.join(', ')} are currently locked. Release them before locking new seats.`
+      );
+      return;
+    }
+    setErrorAlert(null);
     setBookingBusy(true);
     addLog(
       'info',
@@ -735,23 +900,42 @@ export function App() {
         phone: trimmedPhone,
         paymentMethod: prefs.paymentMethod,
         autoClickPay: prefs.autoClickPay,
+        forceDomMode: prefs.forceDomMode ?? false,
+        maxTotalPaisa: maxTotalPaisa > 0 ? maxTotalPaisa : undefined,
+        requireConfirmBeforeCheckout: Boolean(seatPreview.requiresConfirmation),
         retryOptions: {
           count: prefs.seatCount,
           category: prefs.category,
           zone: prefs.zone,
           fallbackToAnyCategory: prefs.fallbackToAnyCategory,
+          allowNonContiguous: prefs.allowNonContiguous,
           pricing: selectedShow.pricing,
         },
       });
       if (res.ok && res.hold) {
-        setActiveHold({ ...res.hold, totalPaisa: seatPreview.totalPaisa });
-        triggerLoudAlarm('success', `Seats Locked (${res.hold.seatIds.join(', ')}) — Complete Payment!`);
-        addLog('success', `Seats locked! Teleported to /checkout (${res.hold.seatIds.join(', ')}).`);
+        const holdWithPrice = { ...res.hold, totalPaisa: res.hold.totalPaisa || seatPreview.totalPaisa };
+        setActiveHold(holdWithPrice);
+        if (res.requiresConfirmation) {
+          setSplitConfirm({ hold: holdWithPrice, reason: seatPreview.reason });
+          triggerLoudAlarm(
+            'attention',
+            `Split Seats Locked (${holdWithPrice.seatIds.join(', ')}) — Confirm Payment?`
+          );
+          addLog('warn', `Split seats locked (${holdWithPrice.seatIds.join(', ')}) — confirm to proceed.`);
+        } else {
+          triggerLoudAlarm('success', `Seats Locked (${res.hold.seatIds.join(', ')}) — Complete Payment!`);
+          addLog('success', `Seats locked! Teleported to /checkout (${res.hold.seatIds.join(', ')}).`);
+        }
+      } else if (res.ok && res.checkoutNavigated) {
+        addLog(
+          'warn',
+          `DOM Fallback active: ${res.domFallbackReason ?? 'Opening seat map in browser tab...'}`
+        );
       } else {
-        addLog('error', res.error ?? 'Booking failed.');
+        reportError('Lock & Checkout Failed', res.error ?? 'Booking failed.');
       }
     } catch (err) {
-      addLog('error', err instanceof Error ? err.message : 'Booking failed.');
+      reportError('Lock & Checkout Error', err instanceof Error ? err.message : 'Booking failed.');
     } finally {
       setBookingBusy(false);
     }
@@ -760,17 +944,29 @@ export function App() {
   const handleReleaseHold = async () => {
     if (!activeHold) return;
     addLog('info', `Releasing seats ${activeHold.seatIds.join(', ')}...`);
-    const res = await triggerReleaseHold({
-      showId: activeHold.showId,
-      ticketId: activeHold.ticketId,
-      seatIds: activeHold.seatIds,
-    });
-    if (res.ok) {
-      addLog('success', 'Seats released back to public pool.');
-      setActiveHold(null);
-      if (prefs.showId) void refreshAvailability(prefs.showId);
-    } else {
-      addLog('error', res.error ?? 'Could not release seats.');
+    try {
+      const res = await triggerReleaseHold({
+        showId: activeHold.showId,
+        ticketId: activeHold.ticketId,
+        seatIds: activeHold.seatIds,
+      });
+      if (res.ok) {
+        setErrorAlert(null);
+        addLog('success', 'Seats released back to public pool.');
+        setActiveHold(null);
+        setSplitConfirm(null);
+        setPaymentHandoff(null);
+        dismissAlarm();
+        if (prefs.showId) void refreshAvailability(prefs.showId);
+        void refreshOrders();
+      } else {
+        reportError('Release Hold Failed', res.error ?? 'Could not release seats.');
+      }
+    } catch (err) {
+      reportError(
+        'Release Hold Failed',
+        err instanceof Error ? err.message : 'Could not release seats.'
+      );
     }
   };
 
@@ -785,14 +981,73 @@ export function App() {
         phone: trimmedPhone,
       });
       if (res.ok) {
+        setErrorAlert(null);
         addLog('success', 'Switched to Card — redirecting to SSLCommerz with seat hold intact!');
       } else {
-        addLog('error', res.error ?? 'Could not switch to Card.');
+        reportError('Switch to Card Failed', res.error ?? 'Could not switch to Card.');
       }
     } catch (err) {
-      addLog('error', err instanceof Error ? err.message : 'Could not switch to Card.');
+      reportError(
+        'Switch to Card Failed',
+        err instanceof Error ? err.message : 'Could not switch to Card.'
+      );
     } finally {
       setSwitchingToCard(false);
+    }
+  };
+
+  const handleReadinessCheck = async () => {
+    setReadinessBusy(true);
+    // This click also unlocks Chrome's AudioContext so the loud alarm can ring later
+    playAlertChime('success', false);
+    try {
+      const res = await runReadinessCheck();
+      if (!res.ok || !res.report) {
+        reportError('Readiness Check Failed', res.error ?? 'No response from background.');
+        return;
+      }
+      const items = [...res.report.items];
+      const pushItem = (id: string, label: string, ok: boolean, detail: string) =>
+        items.push({ id, label, ok, detail });
+      pushItem(
+        'movie',
+        'Target movie / keyword',
+        Boolean(prefs.movieId || prefs.titleKeyword?.trim()),
+        prefs.movieId || prefs.titleKeyword?.trim() ? 'Set' : 'Pick a movie or keyword'
+      );
+      pushItem('branch', 'Branch', Boolean(prefs.venueId), prefs.venueId ? 'Set' : 'Pick a branch');
+      pushItem(
+        'seats',
+        'Seat count',
+        prefs.seatCount >= 1 && prefs.seatCount <= MAX_SEATS_PER_BOOKING,
+        `${prefs.seatCount} seat(s)`
+      );
+      pushItem(
+        'phone',
+        'Checkout phone',
+        phoneValid && trimmedPhone !== '',
+        trimmedPhone === '' ? 'Empty — add a phone for auto-fill' : phoneValid ? 'Valid' : 'Invalid BD number'
+      );
+      pushItem(
+        'cap',
+        'Max price cap',
+        true,
+        prefs.maxTotalBdt > 0 ? `৳${prefs.maxTotalBdt}` : 'No cap'
+      );
+      pushItem('audio', 'Alarm audio', true, 'Unlocked by this click');
+      const report: ReadinessReport = { ok: items.every((i) => i.ok), items };
+      setReadiness(report);
+      if (!report.ok) {
+        const failed = items.filter((i) => !i.ok).map((i) => i.label).join(', ');
+        reportError('Not Ready for Drop', `Fix: ${failed}`, { notify: false });
+      } else {
+        setErrorAlert(null);
+        addLog('success', 'Readiness check passed — ready for drop.');
+      }
+    } catch (err) {
+      reportError('Readiness Check Failed', err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      setReadinessBusy(false);
     }
   };
 
@@ -804,21 +1059,29 @@ export function App() {
       return;
     }
     if (!phoneValid) {
-      addLog('error', 'Phone number is invalid. Enter 01[3-9]XXXXXXXX or leave blank.');
+      reportError('Invalid Phone Number', 'Enter 01[3-9]XXXXXXXX or leave blank.');
       return;
     }
-    const res = await startSniper(prefs);
-    if (res.ok) {
-      setScheduledTargetMs(null);
-      setSniperActive(true);
-      addLog(
-        'success',
-        prefs.burstMode
-          ? 'Burst Drop Watcher active (2s poll + Keep-Awake ON)!'
-          : 'Upcoming Drop Watcher active (10s poll + Keep-Awake ON)!'
+    try {
+      const res = await startSniper(prefs);
+      if (res.ok) {
+        setErrorAlert(null);
+        setScheduledTargetMs(null);
+        setSniperActive(true);
+        addLog(
+          'success',
+          prefs.burstMode
+            ? 'Burst Drop Watcher active (2s poll + Keep-Awake ON)!'
+            : 'Upcoming Drop Watcher active (10s poll + Keep-Awake ON)!'
+        );
+      } else {
+        reportError('Drop Watcher Failed', res.error ?? 'Failed to start Drop Watcher.');
+      }
+    } catch (err) {
+      reportError(
+        'Drop Watcher Failed',
+        err instanceof Error ? err.message : 'Failed to start Drop Watcher.'
       );
-    } else {
-      addLog('error', res.error ?? 'Failed to start Drop Watcher.');
     }
   };
 
@@ -841,27 +1104,41 @@ export function App() {
       return;
     }
     if (!prefs.scheduledLaunchAt) {
-      addLog('error', 'Pick a target date & time to arm Scheduled Drop.');
+      reportError('Schedule Missing', 'Pick a target date & time to arm Scheduled Drop.');
       return;
     }
     const targetMs = Date.parse(prefs.scheduledLaunchAt);
     const serverNow = getServerNowMs();
     if (Number.isNaN(targetMs) || targetMs <= serverNow + 3000) {
-      addLog('error', 'Scheduled launch time must be in the future (server time).');
+      reportError('Invalid Schedule Time', 'Scheduled launch time must be in the future (server time).');
       return;
     }
     const prewarmSec = prefs.prewarmSeconds || 30;
-    const res = await scheduleDrop(targetMs, serverOffsetMs, prewarmSec, prefs);
-    if (res.ok && res.targetEpochMs) {
-      setSniperActive(false);
-      setScheduledTargetMs(res.targetEpochMs);
-      addLog(
-        'success',
-        `Scheduled ${selectedMovie?.title.en ?? 'movie'} at ${new Date(res.targetEpochMs).toLocaleTimeString()} server time (pre-warm -${prewarmSec}s · Keep-Awake ON).`
-      );
-    } else {
-      addLog('error', res.error ?? 'Could not schedule drop.');
+    try {
+      const res = await scheduleDrop(targetMs, serverOffsetMs, prewarmSec, prefs);
+      if (res.ok && res.targetEpochMs) {
+        setErrorAlert(null);
+        setSniperActive(false);
+        setScheduledTargetMs(res.targetEpochMs);
+        addLog(
+          'success',
+          `Scheduled ${selectedMovie?.title.en ?? 'movie'} at ${new Date(res.targetEpochMs).toLocaleTimeString()} server time (pre-warm -${prewarmSec}s · Keep-Awake ON).`
+        );
+      } else {
+        reportError('Schedule Failed', res.error ?? 'Could not schedule drop.');
+      }
+    } catch (err) {
+      reportError('Schedule Failed', err instanceof Error ? err.message : 'Could not schedule drop.');
     }
+  };
+
+  const handleConfirmOwnerReceipt = async () => {
+    await confirmOwnerReceipt(undefined, paymentHandoff?.txnId);
+    setPaymentHandoff((prev) => (prev ? { ...prev, status: 'Settled' } : prev));
+    dismissAlarm();
+    playAlertChime('success');
+    addLog('success', 'Owner-verified receipt confirmed! Order marked Confirmed Paid.');
+    await refreshOrders();
   };
 
   const backupBranchCandidates = useMemo(
@@ -869,8 +1146,79 @@ export function App() {
     [venues, prefs.venueId]
   );
 
+  const hallsForBranch = useMemo(
+    () => halls.filter((h) => !prefs.venueId || h.venueId === prefs.venueId),
+    [halls, prefs.venueId]
+  );
+
   return (
     <div className="mx-auto flex min-h-screen max-w-md flex-col bg-zinc-950 text-zinc-100">
+      {/* Split-Seat Confirmation Popup Modal (when requested N seats aren't together, e.g. 3 + 3 separated) */}
+      {splitConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Split Seats Before Payment"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-sm space-y-3 rounded-2xl border-2 border-amber-400 bg-zinc-950 p-4 shadow-2xl">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Split Seats Locked — Proceed to Payment?
+                </h3>
+                <p className="mt-1 text-xs text-zinc-300">
+                  Seats aren&apos;t side-by-side, so we locked them before anyone else could grab
+                  them:
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/90 p-3 text-xs">
+              <p className="font-mono font-bold text-amber-300">
+                Seats: {splitConfirm.hold.seatIds.join(', ')}
+              </p>
+              <p className="mt-1 font-mono text-emerald-300">
+                Total: {formatBdt(splitConfirm.hold.totalPaisa)} · Hold:{' '}
+                {formatCountdown(Date.parse(splitConfirm.hold.expiresAt), nowMs)}
+              </p>
+              <p className="mt-1 text-[11px] text-zinc-400">{splitConfirm.reason}</p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => void handleReleaseHold()}
+                className="rounded-xl border border-rose-500/50 bg-rose-950/60 px-3 py-2.5 text-xs font-bold text-rose-200 hover:bg-rose-900/70"
+              >
+                Release Seats
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const hold = splitConfirm.hold;
+                  setSplitConfirm(null);
+                  dismissAlarm();
+                  void proceedToCheckout({
+                    phone: trimmedPhone,
+                    paymentMethod: prefs.paymentMethod,
+                    autoClickPay: prefs.autoClickPay,
+                  });
+                  addLog(
+                    'success',
+                    `Confirmed split seats (${hold.seatIds.join(', ')}) — opening /checkout.`
+                  );
+                }}
+                className="rounded-xl bg-amber-400 px-3 py-2.5 text-xs font-bold text-zinc-950 hover:bg-amber-300"
+              >
+                Proceed to Payment
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Top Cinema Header */}
       <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-zinc-950/95 px-4 py-3 backdrop-blur">
         <div className="flex items-center justify-between gap-2">
@@ -1093,6 +1441,34 @@ export function App() {
             </button>
           </div>
         )}
+        {/* Visible Sticky Error Banner (always visible when any error occurs) */}
+        {errorAlert && (
+          <div
+            role="alert"
+            className="mt-2.5 flex items-start justify-between gap-2 rounded-xl border border-rose-500/70 bg-rose-950/90 px-3 py-2 text-xs text-rose-100 shadow-lg shadow-rose-950/50"
+          >
+            <div className="flex min-w-0 items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <div className="min-w-0">
+                <p className="font-bold text-rose-200">
+                  {errorAlert.title}{' '}
+                  <span className="font-mono text-[10px] font-normal text-rose-400">
+                    ({errorAlert.timestamp})
+                  </span>
+                </p>
+                <p className="break-words text-[11px] text-rose-100/90">{errorAlert.message}</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setErrorAlert(null)}
+              aria-label="Dismiss error"
+              className="shrink-0 rounded-md p-1 text-rose-300 hover:bg-rose-900/60 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Main Sequential 6-Step Flow */}
@@ -1104,21 +1480,86 @@ export function App() {
           </div>
         )}
 
-        {/* STEP 1 — Movie & Branch */}
+        {/* STEP 1 — Branch & Movie */}
         <section
           data-step="1"
           className="space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/60 p-3.5"
         >
           <div className="flex items-center justify-between">
             <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-zinc-300 uppercase">
-              <Film className="h-3.5 w-3.5 text-amber-400" /> 1. Movie & Branch
+              <MapPin className="h-3.5 w-3.5 text-rose-400" /> 1. Branch &amp; Movie
             </h2>
             <span className="rounded-full bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-400">
               {shows.length} live shows
             </span>
           </div>
 
-          {/* 1A. Movie */}
+          {/* 1A. Primary Branch + Backup Branches (First!) */}
+          <div className="space-y-1.5">
+            <label
+              htmlFor="branch-select"
+              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+            >
+              <MapPin className="h-3.5 w-3.5 text-rose-400" /> Primary Branch
+            </label>
+            <select
+              id="branch-select"
+              value={prefs.venueId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setPrefs((p) => ({
+                  ...p,
+                  venueId: nextId,
+                  backupVenueIds: p.backupVenueIds.filter((id) => id !== nextId),
+                  showId: '',
+                  manualSeatIds: [],
+                }));
+              }}
+              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
+            >
+              {venues.length === 0 && <option value="">Loading branches...</option>}
+              {venuesByCity.map(([city, list]) => (
+                <optgroup key={city} label={city}>
+                  {list.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      [{v.shortCode}] {v.name.en}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+
+            {backupBranchCandidates.length > 0 && (
+              <div className="space-y-1 pt-0.5">
+                <span className="text-[10px] font-medium text-zinc-400">
+                  Backup Branches (optional fallback if primary is full):
+                </span>
+                <div className="flex flex-wrap gap-1">
+                  {backupBranchCandidates.map((v) => {
+                    const selected = prefs.backupVenueIds.includes(v.id);
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => handleToggleBackupBranch(v.id)}
+                        aria-pressed={selected}
+                        title={v.name.en}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
+                          selected
+                            ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                            : 'border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
+                        }`}
+                      >
+                        {v.shortCode}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 1B. Movie (Grouped by selected branch!) */}
           <div className="space-y-1">
             <label
               htmlFor="movie-select"
@@ -1197,71 +1638,6 @@ export function App() {
               </div>
             )}
           </div>
-
-          {/* 1B. Primary Branch + Backup Branches */}
-          <div className="space-y-1.5">
-            <label
-              htmlFor="branch-select"
-              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
-            >
-              <MapPin className="h-3.5 w-3.5 text-rose-400" /> Primary Branch
-            </label>
-            <select
-              id="branch-select"
-              value={prefs.venueId}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setPrefs((p) => ({
-                  ...p,
-                  venueId: nextId,
-                  backupVenueIds: p.backupVenueIds.filter((id) => id !== nextId),
-                  showId: '',
-                  manualSeatIds: [],
-                }));
-              }}
-              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
-            >
-              {venues.length === 0 && <option value="">Loading branches...</option>}
-              {venuesByCity.map(([city, list]) => (
-                <optgroup key={city} label={city}>
-                  {list.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      [{v.shortCode}] {v.name.en}
-                    </option>
-                  ))}
-                </optgroup>
-              ))}
-            </select>
-
-            {backupBranchCandidates.length > 0 && (
-              <div className="space-y-1 pt-0.5">
-                <span className="text-[10px] font-medium text-zinc-400">
-                  Backup Branches (optional fallback if primary is full):
-                </span>
-                <div className="flex flex-wrap gap-1">
-                  {backupBranchCandidates.map((v) => {
-                    const selected = prefs.backupVenueIds.includes(v.id);
-                    return (
-                      <button
-                        key={v.id}
-                        type="button"
-                        onClick={() => handleToggleBackupBranch(v.id)}
-                        aria-pressed={selected}
-                        title={v.name.en}
-                        className={`rounded-md border px-2 py-0.5 font-mono text-[10px] font-semibold transition ${
-                          selected
-                            ? 'border-amber-400 bg-amber-400/15 text-amber-300'
-                            : 'border-zinc-800 bg-zinc-950 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
-                        }`}
-                      >
-                        {v.shortCode}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
         </section>
 
         {/* STEP 2 — Date, Format & Showtime */}
@@ -1273,44 +1649,23 @@ export function App() {
             <Calendar className="h-3.5 w-3.5 text-amber-400" /> 2. Date, Format & Showtime
           </h2>
 
-          {/* Date Pills or Other-Branch Switch / Upcoming Notice */}
+          {/* Date Pills + Custom Future Target Date (e.g. 5+ days from now) */}
           <div className="space-y-1.5">
-            <span className="text-xs font-medium text-zinc-300">Date</span>
-            {availableDates.length === 0 ? (
-              otherBranchesForMovie.length > 0 ? (
-                <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-[11px] text-zinc-300">
-                  <p>
-                    No shows at <strong>{currentVenue?.shortCode ?? 'this branch'}</strong> —
-                    currently playing at:
-                  </p>
-                  <div className="flex flex-wrap gap-1.5">
-                    {otherBranchesForMovie.map(({ venue, count }) => (
-                      <button
-                        key={venue.id}
-                        type="button"
-                        onClick={() =>
-                          setPrefs((p) => ({
-                            ...p,
-                            venueId: venue.id,
-                            backupVenueIds: p.backupVenueIds.filter((id) => id !== venue.id),
-                            showId: '',
-                            manualSeatIds: [],
-                          }))
-                        }
-                        className="rounded-md border border-amber-400/50 bg-amber-400/10 px-2 py-1 font-mono text-[10px] font-semibold text-amber-300 hover:bg-amber-400/20"
-                      >
-                        [{venue.shortCode}] ({count} shows)
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <p className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200/90">
-                  Upcoming drop! Use <strong>Step 5 (Schedule Drop)</strong> or click{' '}
-                  <strong>Watch & Auto-Book Drop</strong> below.
-                </p>
-              )
-            ) : (
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-300">Date</span>
+              {prefs.date && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrefs((p) => ({ ...p, date: '', showId: '', manualSeatIds: [] }))
+                  }
+                  className="text-[10px] font-medium text-amber-400 hover:text-amber-300"
+                >
+                  Any Date
+                </button>
+              )}
+            </div>
+            {availableDates.length > 0 && (
               <div className="flex flex-wrap gap-1.5">
                 {availableDates.map(({ date, count }) => {
                   const active = prefs.date === date;
@@ -1332,6 +1687,50 @@ export function App() {
                     </button>
                   );
                 })}
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 pt-0.5">
+              <label htmlFor="custom-target-date" className="shrink-0 text-[10px] text-zinc-400">
+                Future Date:
+              </label>
+              <input
+                id="custom-target-date"
+                type="date"
+                value={prefs.date}
+                onChange={(e) =>
+                  setPrefs((p) => ({ ...p, date: e.target.value, showId: '', manualSeatIds: [] }))
+                }
+                className="min-w-0 flex-1 rounded-lg border border-zinc-700/80 bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-100 outline-none focus:border-amber-400"
+              />
+            </div>
+
+            {availableDates.length === 0 && otherBranchesForMovie.length > 0 && (
+              <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-zinc-950/70 p-2.5 text-[11px] text-zinc-300">
+                <p>
+                  No shows at <strong>{currentVenue?.shortCode ?? 'this branch'}</strong> —
+                  currently playing at:
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {otherBranchesForMovie.map(({ venue, count }) => (
+                    <button
+                      key={venue.id}
+                      type="button"
+                      onClick={() =>
+                        setPrefs((p) => ({
+                          ...p,
+                          venueId: venue.id,
+                          backupVenueIds: p.backupVenueIds.filter((id) => id !== venue.id),
+                          showId: '',
+                          manualSeatIds: [],
+                        }))
+                      }
+                      className="rounded-md border border-amber-400/50 bg-amber-400/10 px-2 py-1 font-mono text-[10px] font-semibold text-amber-300 hover:bg-amber-400/20"
+                    >
+                      [{venue.shortCode}] ({count} shows)
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
           </div>
@@ -1386,40 +1785,158 @@ export function App() {
             </div>
           </div>
 
-          {/* Showtime Dropdown */}
-          <div className="space-y-1">
-            <label
-              htmlFor="showtime-select"
-              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
-            >
-              <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
-            </label>
-            <select
-              id="showtime-select"
-              value={prefs.showId}
-              onChange={(e) =>
-                setPrefs((p) => ({
-                  ...p,
-                  showId: e.target.value,
-                  category: 'any',
-                  manualSeatIds: [],
-                }))
-              }
-              disabled={showsForDate.length === 0}
-              className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 disabled:opacity-50"
-            >
-              {showsForDate.length === 0 && <option value="">Waiting for matching drop...</option>}
-              {showsForDate.map((s) => {
-                const open = isShowBookable(s);
-                const minPrice = s.priceRange?.minPaisa ?? s.pricing[0]?.price ?? 0;
-                return (
-                  <option key={s.id} value={s.id}>
-                    {formatShowTime12h(s.time)} · {s.format} · {s.availableSeats}/{s.totalSeats} ·{' '}
-                    {formatBdt(minPrice)} {open ? '' : '[Closed]'}
+          {/* Upcoming-release options: title keyword, date mode, ranked formats */}
+          <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5">
+            <p className="text-[10px] font-semibold tracking-wide text-amber-300 uppercase">
+              Upcoming Release Options
+            </p>
+            <div className="space-y-1">
+              <label htmlFor="title-keyword" className="text-[11px] text-zinc-300">
+                Title keyword (fallback if selected movie has no shows)
+              </label>
+              <input
+                id="title-keyword"
+                type="text"
+                placeholder="e.g. Avengers, Dune"
+                value={prefs.titleKeyword ?? ''}
+                onChange={(e) => setPrefs((p) => ({ ...p, titleKeyword: e.target.value }))}
+                className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="date-mode" className="text-[11px] text-zinc-300">
+                Date targeting
+              </label>
+              <select
+                id="date-mode"
+                value={prefs.dateMode ?? 'exact'}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    dateMode: e.target.value as 'exact' | 'any-open' | 'weekend',
+                  }))
+                }
+                className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+              >
+                <option value="exact">Exact selected date</option>
+                <option value="any-open">Any open date</option>
+                <option value="weekend">Weekend only (Fri/Sat)</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <p className="text-[11px] text-zinc-300">
+                Format priority (tap in order):{' '}
+                <span className="font-mono text-amber-300">
+                  {(prefs.formatPriority ?? []).length > 0
+                    ? (prefs.formatPriority ?? []).join(' → ')
+                    : 'none'}
+                </span>
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {['IMAX', 'ATMOS', '3D', '2D'].map((f) => {
+                  const idx = (prefs.formatPriority ?? []).indexOf(f);
+                  return (
+                    <button
+                      key={f}
+                      type="button"
+                      aria-pressed={idx >= 0}
+                      onClick={() =>
+                        setPrefs((p) => {
+                          const cur = p.formatPriority ?? [];
+                          return {
+                            ...p,
+                            formatPriority: cur.includes(f)
+                              ? cur.filter((x) => x !== f)
+                              : [...cur, f],
+                          };
+                        })
+                      }
+                      className={`rounded-md border px-2 py-1 font-mono text-[10px] font-semibold ${
+                        idx >= 0
+                          ? 'border-amber-400 bg-amber-400/20 text-amber-200'
+                          : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                      }`}
+                    >
+                      {idx >= 0 ? `${idx + 1}. ` : ''}
+                      {f}
+                    </button>
+                  );
+                })}
+                {(prefs.formatPriority ?? []).length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setPrefs((p) => ({ ...p, formatPriority: [] }))}
+                    className="rounded-md px-2 py-1 text-[10px] text-zinc-500 hover:text-rose-300"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Hall Filter + Showtime Dropdown */}
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-1 space-y-1">
+              <label htmlFor="hall-filter-select" className="text-xs font-medium text-zinc-300">
+                Hall
+              </label>
+              <select
+                id="hall-filter-select"
+                value={prefs.hallFilter}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    hallFilter: e.target.value,
+                    showId: '',
+                    manualSeatIds: [],
+                  }))
+                }
+                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
+              >
+                <option value="">Any Hall</option>
+                {hallsForBranch.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.name?.en ?? h.id.slice(0, 8)}
                   </option>
-                );
-              })}
-            </select>
+                ))}
+              </select>
+            </div>
+
+            <div className="col-span-2 space-y-1">
+              <label
+                htmlFor="showtime-select"
+                className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+              >
+                <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
+              </label>
+              <select
+                id="showtime-select"
+                value={prefs.showId}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    showId: e.target.value,
+                    category: 'any',
+                    manualSeatIds: [],
+                  }))
+                }
+                disabled={showsForDate.length === 0}
+                className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 disabled:opacity-50"
+              >
+                {showsForDate.length === 0 && <option value="">Waiting for matching drop...</option>}
+                {showsForDate.map((s) => {
+                  const open = isShowBookable(s);
+                  const minPrice = s.priceRange?.minPaisa ?? s.pricing[0]?.price ?? 0;
+                  return (
+                    <option key={s.id} value={s.id}>
+                      {formatShowTime12h(s.time)} · {s.format} · {s.availableSeats}/{s.totalSeats} ·{' '}
+                      {formatBdt(minPrice)} {open ? '' : '[Closed]'}
+                    </option>
+                  );
+                })}
+              </select>
+            </div>
           </div>
         </section>
 
@@ -1579,6 +2096,30 @@ export function App() {
                 className="h-3.5 w-3.5 accent-amber-400"
               />
             </label>
+            <label className="flex items-center justify-between rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-3 py-2 text-[11px] text-zinc-300">
+              <span>Allow Split Seats without confirmation popup</span>
+              <input
+                id="allow-split-seats"
+                type="checkbox"
+                checked={prefs.allowNonContiguous}
+                onChange={(e) =>
+                  setPrefs((p) => ({ ...p, allowNonContiguous: e.target.checked }))
+                }
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+            </label>
+            <label className="flex items-center justify-between rounded-xl border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-200">
+              <span>Force DOM Mode (auto-falls back on API fail anyway)</span>
+              <input
+                id="force-dom-mode"
+                type="checkbox"
+                checked={Boolean(prefs.forceDomMode)}
+                onChange={(e) =>
+                  setPrefs((p) => ({ ...p, forceDomMode: e.target.checked }))
+                }
+                className="h-3.5 w-3.5 accent-amber-400"
+              />
+            </label>
           </div>
         </section>
 
@@ -1632,23 +2173,56 @@ export function App() {
             })}
           </div>
 
-          <div className="space-y-1">
-            <label htmlFor="checkout-phone" className="text-xs font-medium text-zinc-300">
-              SMS Phone <span className="text-[10px] text-zinc-500">(Optional)</span>
-            </label>
-            <input
-              id="checkout-phone"
-              type="tel"
-              placeholder="017XXXXXXXX (leave blank to use account default)"
-              value={prefs.phone}
-              onChange={(e) => setPrefs((p) => ({ ...p, phone: e.target.value }))}
-              className={`w-full rounded-xl border bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none transition ${
-                trimmedPhone && !phoneValid
-                  ? 'border-rose-500 focus:ring-2 focus:ring-rose-500/20'
-                  : 'border-zinc-700/80 focus:border-amber-400'
-              }`}
-            />
+          <div className="grid grid-cols-3 gap-2">
+            <div className="col-span-2 space-y-1">
+              <label htmlFor="checkout-phone" className="text-xs font-medium text-zinc-300">
+                SMS Phone <span className="text-[10px] text-zinc-500">(Optional)</span>
+              </label>
+              <input
+                id="checkout-phone"
+                type="tel"
+                placeholder="017XXXXXXXX"
+                value={prefs.phone}
+                onChange={(e) => setPrefs((p) => ({ ...p, phone: e.target.value }))}
+                className={`w-full rounded-xl border bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 outline-none transition ${
+                  trimmedPhone && !phoneValid
+                    ? 'border-rose-500 focus:ring-2 focus:ring-rose-500/20'
+                    : 'border-zinc-700/80 focus:border-amber-400'
+                }`}
+              />
+            </div>
+
+            <div className="col-span-1 space-y-1">
+              <label htmlFor="max-total-bdt" className="text-xs font-medium text-zinc-300">
+                Max Total ৳
+              </label>
+              <input
+                id="max-total-bdt"
+                type="number"
+                min={0}
+                step={100}
+                placeholder="0=any"
+                value={prefs.maxTotalBdt}
+                onChange={(e) =>
+                  setPrefs((p) => ({
+                    ...p,
+                    maxTotalBdt: Math.max(0, Number.parseInt(e.target.value || '0', 10)),
+                  }))
+                }
+                className={`w-full rounded-xl border bg-zinc-950 px-2.5 py-2 font-mono text-xs text-zinc-100 outline-none ${
+                  !withinPriceCap
+                    ? 'border-rose-500 text-rose-300'
+                    : 'border-zinc-700/80 focus:border-amber-400'
+                }`}
+              />
+            </div>
           </div>
+
+          {!withinPriceCap && seatPreview && (
+            <p className="text-[11px] text-rose-400">
+              Total ({formatBdt(seatPreview.totalPaisa)}) exceeds Max Total ৳{prefs.maxTotalBdt}.
+            </p>
+          )}
 
           <div className="flex items-center justify-between rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-2">
             <div>
@@ -1695,21 +2269,94 @@ export function App() {
           </div>
         </section>
 
-        {/* STEP 5 — Auto-Book Mode: Start Now vs Schedule Later (Zero Conflict) */}
+        {/* STEP 5 — Payment Handoff (Auto-Scrolls on Arrival) */}
+        <div ref={paymentSectionRef} data-step="5" className="space-y-3">
+          {activeHold && (
+            <section className="rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                  <div>
+                    <p className="text-xs font-semibold text-emerald-200">
+                      Seats Locked: {activeHold.seatIds.join(', ')}
+                    </p>
+                    <p className="font-mono text-[11px] text-emerald-400">
+                      Hold expires in {formatCountdown(Date.parse(activeHold.expiresAt), nowMs)}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleReleaseHold()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/60 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-900/70"
+                >
+                  <Trash2 className="h-3 w-3" /> Release
+                </button>
+              </div>
+            </section>
+          )}
+
+          {paymentHandoff ? (
+            <PaymentHandoffCard
+              handoff={paymentHandoff}
+              nowMs={nowMs}
+              switchingToCard={switchingToCard}
+              onFocusTab={() => void focusTab(paymentHandoff.tabId, paymentHandoff.url)}
+              onSwitchToCard={() => void handleSwitchQrToCard()}
+              onConfirmOwnerReceipt={() => void handleConfirmOwnerReceipt()}
+              onDismiss={() => {
+                setPaymentHandoff(null);
+                void clearPaymentHandoff();
+              }}
+            />
+          ) : (
+            <section className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-3 text-center">
+              <p className="text-[11px] font-medium text-zinc-400">
+                5. Payment QR / Link will appear right here once seats lock &amp; checkout initiates.
+              </p>
+            </section>
+          )}
+        </div>
+
+        {/* STEP 6 (At Bottom, right above CTA) — Auto-Book Mode: Start Now vs Schedule Later */}
         <section
-          data-step="5"
+          data-step="6"
           className="space-y-3 rounded-2xl border border-amber-500/30 bg-zinc-900/60 p-3.5"
         >
           <div className="flex items-center justify-between gap-2">
             <h2 className="flex items-center gap-1.5 text-xs font-semibold tracking-wide text-amber-300 uppercase">
-              <Timer className="h-3.5 w-3.5 text-amber-400" /> 5. Auto-Book Mode
+              <Timer className="h-3.5 w-3.5 text-amber-400" /> 6. Auto-Book Mode
             </h2>
             <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
               <Flame className="h-3 w-3" /> 5x 409 Retry
             </span>
           </div>
 
-          {/* 2-Tab Mode Switch: Start Now vs Schedule Later */}
+          <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5">
+            <button
+              type="button"
+              onClick={() => void handleReadinessCheck()}
+              disabled={readinessBusy}
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-50"
+            >
+              {readinessBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ShieldCheck className="h-3.5 w-3.5" />
+              )}
+              Check Readiness
+            </button>
+            {readiness && (
+              <ul className="space-y-1 text-[11px]">
+                {readiness.items.map((it) => (
+                  <li key={it.id} className={it.ok ? 'text-emerald-300' : 'text-rose-300'}>
+                    {it.ok ? '✓' : '✗'} {it.label}: <span className="text-zinc-300">{it.detail}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 gap-1 rounded-xl border border-zinc-800 bg-zinc-950 p-1">
             <button
               type="button"
@@ -1775,7 +2422,6 @@ export function App() {
             </div>
           ) : (
             <div className="space-y-2.5">
-              {/* Live Server-Synced Clock Badge */}
               <div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-950/80 px-2.5 py-1.5 font-mono text-[10px]">
                 <span className="text-zinc-400">
                   Server Time:{' '}
@@ -1877,7 +2523,6 @@ export function App() {
             </div>
           )}
 
-          {/* Live Drop Radar Status */}
           {sniperActive && (
             <div className="space-y-1.5 rounded-xl border border-rose-500/40 bg-rose-950/25 p-3">
               <div className="flex items-center justify-between gap-2">
@@ -1900,89 +2545,82 @@ export function App() {
           )}
         </section>
 
-        {/* STEP 6 — Payment Handoff (At the Very Bottom — Auto-Scrolls on Arrival) */}
-        <div ref={paymentSectionRef} data-step="6" className="space-y-3">
-          {activeHold && (
-            <section className="rounded-xl border border-emerald-500/40 bg-emerald-950/30 p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                  <div>
-                    <p className="text-xs font-semibold text-emerald-200">
-                      Seats Locked: {activeHold.seatIds.join(', ')}
-                    </p>
-                    <p className="font-mono text-[11px] text-emerald-400">
-                      Hold expires in {formatCountdown(Date.parse(activeHold.expiresAt), nowMs)}
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleReleaseHold()}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-950/60 px-2.5 py-1 text-[11px] font-medium text-rose-200 hover:bg-rose-900/70"
-                >
-                  <Trash2 className="h-3 w-3" /> Release
-                </button>
-              </div>
-            </section>
-          )}
-
-          {paymentHandoff ? (
-            <PaymentHandoffCard
-              handoff={paymentHandoff}
-              nowMs={nowMs}
-              switchingToCard={switchingToCard}
-              onFocusTab={() => void focusTab(paymentHandoff.tabId, paymentHandoff.url)}
-              onSwitchToCard={() => void handleSwitchQrToCard()}
-              onDismiss={() => {
-                setPaymentHandoff(null);
-                void clearPaymentHandoff();
-              }}
-            />
-          ) : (
-            <section className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 p-3 text-center">
-              <p className="text-[11px] font-medium text-zinc-400">
-                6. Payment QR / Link will appear right here once seats lock &amp; checkout initiates.
-              </p>
-            </section>
-          )}
-        </div>
-
-        {/* Collapsible Activity Log */}
+        {/* Collapsible Activity & Redacted Persistent Audit History (FR-10) */}
         <section className="rounded-2xl border border-zinc-800/90 bg-zinc-900/40">
-          <button
-            type="button"
-            onClick={() => setShowLogs((v) => !v)}
-            className="flex w-full items-center justify-between px-3.5 py-2.5 text-xs font-medium text-zinc-300"
-          >
-            <span className="flex items-center gap-1.5">
-              <Terminal className="h-3.5 w-3.5 text-zinc-400" /> Activity Log ({logs.length})
-            </span>
-            {showLogs ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-          </button>
+          <div className="flex items-center justify-between px-3.5 py-2.5">
+            <button
+              type="button"
+              onClick={() => {
+                setShowLogs((v) => !v);
+                void refreshOrders();
+              }}
+              className="flex flex-1 items-center justify-between text-xs font-medium text-zinc-300"
+            >
+              <span className="flex items-center gap-1.5">
+                <Terminal className="h-3.5 w-3.5 text-zinc-400" /> Redacted Audit &amp; Log (
+                {auditHistory.length + logs.length})
+              </span>
+              {showLogs ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+            </button>
+            {auditHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  void clearAuditHistory().then(() => setAuditHistory([]));
+                }}
+                title="Clear persisted audit history"
+                className="ml-2 text-[10px] text-zinc-500 hover:text-rose-400"
+              >
+                Clear
+              </button>
+            )}
+          </div>
           {showLogs && (
-            <div className="max-h-40 space-y-1 overflow-y-auto border-t border-zinc-800/80 px-3 py-2 font-mono text-[10px]">
-              {logs.length === 0 ? (
-                <p className="text-zinc-500">No events yet.</p>
+            <div className="max-h-48 space-y-1 overflow-y-auto border-t border-zinc-800/80 px-3 py-2 font-mono text-[10px]">
+              {auditHistory.length === 0 && logs.length === 0 ? (
+                <p className="text-zinc-500">No audit events yet.</p>
               ) : (
-                logs.map((entry) => (
-                  <div key={entry.id} className="flex gap-2">
-                    <span className="shrink-0 text-zinc-500">{entry.timestamp}</span>
-                    <span
-                      className={
-                        entry.level === 'error'
-                          ? 'text-rose-400'
-                          : entry.level === 'success'
-                            ? 'text-emerald-400'
-                            : entry.level === 'warn'
-                              ? 'text-amber-300'
-                              : 'text-zinc-300'
-                      }
-                    >
-                      {entry.message}
-                    </span>
-                  </div>
-                ))
+                <>
+                  {auditHistory.map((a) => (
+                    <div key={a.id} className="flex gap-2">
+                      <span className="shrink-0 text-zinc-500">
+                        {new Date(a.timestamp).toLocaleTimeString('en-US', { hour12: false })}
+                      </span>
+                      <span className="shrink-0 text-amber-400/80">[{a.action}]</span>
+                      <span
+                        className={
+                          a.level === 'error'
+                            ? 'text-rose-400'
+                            : a.level === 'success'
+                              ? 'text-emerald-400'
+                              : a.level === 'warn'
+                                ? 'text-amber-300'
+                                : 'text-zinc-300'
+                        }
+                      >
+                        {a.message}
+                      </span>
+                    </div>
+                  ))}
+                  {logs.map((entry) => (
+                    <div key={entry.id} className="flex gap-2">
+                      <span className="shrink-0 text-zinc-500">{entry.timestamp}</span>
+                      <span
+                        className={
+                          entry.level === 'error'
+                            ? 'text-rose-400'
+                            : entry.level === 'success'
+                              ? 'text-emerald-400'
+                              : entry.level === 'warn'
+                                ? 'text-amber-300'
+                                : 'text-zinc-300'
+                        }
+                      >
+                        {entry.message}
+                      </span>
+                    </div>
+                  ))}
+                </>
               )}
             </div>
           )}
@@ -1995,7 +2633,7 @@ export function App() {
           <div className="grid grid-cols-5 gap-2">
             <button
               type="button"
-              disabled={!phoneValid || bookingBusy}
+              disabled={bookingBusy}
               onClick={() => void handleInstantBook()}
               className="col-span-3 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-amber-400 to-amber-500 px-3 py-2.5 text-xs font-bold text-zinc-950 shadow-lg shadow-amber-500/20 transition hover:from-amber-300 hover:to-amber-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -2023,7 +2661,6 @@ export function App() {
         ) : (
           <button
             type="button"
-            disabled={!phoneValid}
             onClick={() => void handleToggleSniper()}
             className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition disabled:opacity-40 ${
               sniperActive

@@ -10,6 +10,7 @@ interface PaymentHandoffCardProps {
   switchingToCard?: boolean;
   onFocusTab: () => void;
   onSwitchToCard?: () => void;
+  onConfirmOwnerReceipt?: () => void;
   onDismiss: () => void;
 }
 
@@ -29,6 +30,7 @@ export function PaymentHandoffCard({
   switchingToCard = false,
   onFocusTab,
   onSwitchToCard,
+  onConfirmOwnerReceipt,
   onDismiss,
 }: PaymentHandoffCardProps) {
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
@@ -90,17 +92,17 @@ export function PaymentHandoffCard({
           <div>
             <p className="text-xs font-bold text-white">
               {isSettled
-                ? 'Payment Confirmed!'
+                ? 'Confirmed Paid!'
                 : handoff.channel === 'banglaqr'
-                  ? 'Bangla QR Ready (bKash / Nagad)'
-                  : 'SSLCommerz Payment Link Ready'}
+                  ? 'Held (Unpaid) — Bangla QR Ready'
+                  : 'Held (Unpaid) — SSLCommerz Link'}
             </p>
             <p className="font-mono text-[10px] text-zinc-400">
               {handoff.amountPaisa ? `${formatBdt(handoff.amountPaisa)} · ` : ''}
               {isSettled
-                ? 'Tickets issued'
+                ? 'Authoritative / Owner-Verified'
                 : remaining
-                  ? `Expires in ${remaining}`
+                  ? `Hold/Pay expires in ${remaining}`
                   : 'Complete payment now'}
             </p>
           </div>
@@ -170,6 +172,18 @@ export function PaymentHandoffCard({
             <ArrowLeftRight className="h-3.5 w-3.5" />
           )}
           Switch to Card (Keep 10m Seat Hold)
+        </button>
+      )}
+
+      {/* FR-08: Owner-Verified Receipt Confirmation */}
+      {!isSettled && onConfirmOwnerReceipt && (
+        <button
+          type="button"
+          onClick={onConfirmOwnerReceipt}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-[11px] font-medium text-zinc-300 hover:border-emerald-400 hover:text-emerald-300"
+        >
+          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+          I Have Paid (Verify Receipt)
         </button>
       )}
     </section>

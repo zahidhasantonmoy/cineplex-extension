@@ -10,7 +10,8 @@
     "alarms",
     "notifications",
     "cookies",
-    "power"
+    "power",
+    "scripting"
   ],
   "host_permissions": [
     "https://starcineplex.com/*",

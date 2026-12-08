@@ -116,23 +116,58 @@ describe('selectOptimalSeats', () => {
     expect(res).toBeNull();
   });
 
-  it('falls back to best available seats when no contiguous block exists', () => {
+  it('blocks non-contiguous seats by default (FR-04) and allows them only when approved', () => {
     const seats: Seat[] = [
       { seatId: 'A01', row: 'A', column: 1, label: 'A01', category: 'premium', status: 'Available' },
       { seatId: 'A02', row: 'A', column: 2, label: 'A02', category: 'premium', status: 'Booked' },
       { seatId: 'A03', row: 'A', column: 3, label: 'A03', category: 'premium', status: 'Available' },
     ];
-    const res = selectOptimalSeats({
+
+    const blocked = selectOptimalSeats({
       seats,
       pricing: PRICING,
       count: 2,
       category: 'premium',
       zone: 'middle',
     });
+    expect(blocked).toBeNull();
+
+    const approved = selectOptimalSeats({
+      seats,
+      pricing: PRICING,
+      count: 2,
+      category: 'premium',
+      zone: 'middle',
+      allowNonContiguous: true,
+    });
+    expect(approved).not.toBeNull();
+    expect(approved?.strategy).toBe('best-available-fallback');
+    expect(approved?.seatIds).toHaveLength(2);
+  });
+
+  it('locks 3+3 separated corner seats and flags requiresConfirmation when allowSplitWithConfirm is true', () => {
+    const seats: Seat[] = [
+      { seatId: 'A01', row: 'A', column: 1, label: 'A01', category: 'premium', status: 'Available' },
+      { seatId: 'A02', row: 'A', column: 2, label: 'A02', category: 'premium', status: 'Available' },
+      { seatId: 'A03', row: 'A', column: 3, label: 'A03', category: 'premium', status: 'Available' },
+      { seatId: 'F08', row: 'F', column: 8, label: 'F08', category: 'premium', status: 'Available' },
+      { seatId: 'F09', row: 'F', column: 9, label: 'F09', category: 'premium', status: 'Available' },
+      { seatId: 'F10', row: 'F', column: 10, label: 'F10', category: 'premium', status: 'Available' },
+    ];
+
+    const res = selectOptimalSeats({
+      seats,
+      pricing: PRICING,
+      count: 6,
+      category: 'premium',
+      zone: 'middle',
+      allowSplitWithConfirm: true,
+    });
 
     expect(res).not.toBeNull();
-    expect(res?.strategy).toBe('best-available-fallback');
-    expect(res?.seatIds).toHaveLength(2);
+    expect(res?.strategy).toBe('split-requires-confirmation');
+    expect(res?.requiresConfirmation).toBe(true);
+    expect(res?.seatIds).toHaveLength(6);
   });
 
   it('falls back to any available category when preferred category is sold out', () => {

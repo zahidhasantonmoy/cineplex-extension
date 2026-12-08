@@ -34,6 +34,8 @@ export interface SelectSeatsOptions {
   zone: SeatZone;
   manualSeatIds?: string[];
   fallbackToAnyCategory?: boolean;
+  allowNonContiguous?: boolean; // If true, auto-proceeds on split seats; if false, locks split seats & asks confirmation when allowSplitWithConfirm is true
+  allowSplitWithConfirm?: boolean;
 }
 
 /**
@@ -52,6 +54,8 @@ export function selectOptimalSeats(options: SelectSeatsOptions): SeatSelectionRe
     zone,
     manualSeatIds = [],
     fallbackToAnyCategory = true,
+    allowNonContiguous = false,
+    allowSplitWithConfirm = false,
   } = options;
 
   const available = seats.filter((s) => s.status === 'Available' && !s.onlineLocked);
@@ -130,6 +134,11 @@ export function selectOptimalSeats(options: SelectSeatsOptions): SeatSelectionRe
       return { seats: bestBlock, contiguous: true };
     }
 
+    // FR-04: Contiguous same-row seats required unless approved OR split-with-confirmation is enabled
+    if (!allowNonContiguous && !allowSplitWithConfirm) {
+      return null;
+    }
+
     const ranked = [...pool].sort((a, b) => {
       const rowA = getRowRank(Math.max(0, allRows.indexOf(a.row)), allRows.length, zone);
       const rowB = getRowRank(Math.max(0, allRows.indexOf(b.row)), allRows.length, zone);
@@ -150,18 +159,26 @@ export function selectOptimalSeats(options: SelectSeatsOptions): SeatSelectionRe
   const primaryPick = findBestInPool(preferredPool);
   if (primaryPick) {
     const picked = primaryPick.seats;
+    const isSplitConfirm = !primaryPick.contiguous && !allowNonContiguous;
     return {
       seats: picked,
       seatIds: picked.map((s) => s.seatId),
       totalPaisa: calculateSeatsTotalPaisa(picked, pricing),
-      strategy: primaryPick.contiguous ? 'contiguous-auto' : 'best-available-fallback',
+      strategy: primaryPick.contiguous
+        ? 'contiguous-auto'
+        : isSplitConfirm
+          ? 'split-requires-confirmation'
+          : 'best-available-fallback',
+      requiresConfirmation: isSplitConfirm,
       reason: primaryPick.contiguous
         ? `Best contiguous ${zone} seats in Row ${picked[0].row} (${picked
             .map((s) => s.seatId)
             .join(', ')})`
-        : `No contiguous block of ${count} found; picked closest available (${picked
-            .map((s) => s.seatId)
-            .join(', ')})`,
+        : isSplitConfirm
+          ? `Split seats locked (${picked.map((s) => s.seatId).join(', ')}) — confirm to proceed to payment`
+          : `No contiguous block of ${count} found; picked closest available (${picked
+              .map((s) => s.seatId)
+              .join(', ')})`,
     };
   }
 
@@ -171,14 +188,18 @@ export function selectOptimalSeats(options: SelectSeatsOptions): SeatSelectionRe
     if (fallbackPick) {
       const picked = fallbackPick.seats;
       const cats = Array.from(new Set(picked.map((s) => s.category))).join(', ');
+      const isSplitConfirm = !fallbackPick.contiguous && !allowNonContiguous;
       return {
         seats: picked,
         seatIds: picked.map((s) => s.seatId),
         totalPaisa: calculateSeatsTotalPaisa(picked, pricing),
-        strategy: 'category-fallback',
-        reason: `${category} unavailable — auto-fallback to ${cats} (${picked
-          .map((s) => s.seatId)
-          .join(', ')})`,
+        strategy: isSplitConfirm ? 'split-requires-confirmation' : 'category-fallback',
+        requiresConfirmation: isSplitConfirm,
+        reason: isSplitConfirm
+          ? `Split across ${cats} (${picked.map((s) => s.seatId).join(', ')}) — confirm to proceed to payment`
+          : `${category} unavailable — auto-fallback to ${cats} (${picked
+              .map((s) => s.seatId)
+              .join(', ')})`,
       };
     }
   }

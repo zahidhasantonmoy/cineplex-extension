@@ -53,6 +53,23 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await sidepanel.goto(`chrome-extension://${extensionId}/sidepanel.html`);
     await expect(sidepanel.getByRole('heading', { name: /Star Cineplex Auto-Booker/i })).toBeVisible();
 
+    // 1b. Verify extension automatically opens starcineplex.com/showtimes & injects live HUD
+    await expect
+      .poll(() => context.pages().some((p) => p.url().includes('starcineplex.com/showtimes')), {
+        timeout: 15_000,
+      })
+      .toBe(true);
+    const showtimesPage = context
+      .pages()
+      .find((p) => p.url().includes('starcineplex.com/showtimes'))!;
+    await expect
+      .poll(
+        async () =>
+          showtimesPage.evaluate(() => Boolean(document.getElementById('sc-autobooker-hud-host'))),
+        { timeout: 10_000 }
+      )
+      .toBe(true);
+
     // 2. Verify live catalog loads directly from https://api.kichole.com via MV3 host_permissions
     const branchSelect = sidepanel.locator('#branch-select');
     await expect
@@ -95,7 +112,12 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await expect(sidepanel.getByRole('button', { name: /Auto \d+s/i })).toBeVisible();
     await expect(sidepanel.getByRole('button', { name: /Go to Login/i })).toBeVisible();
     await expect(sidepanel.locator('#format-select')).toBeVisible();
+    await expect(sidepanel.locator('#custom-target-date')).toBeVisible();
+    await expect(sidepanel.locator('#hall-filter-select')).toBeVisible();
     await expect(sidepanel.locator('#time-window-select')).toBeVisible();
+    await expect(sidepanel.locator('#allow-split-seats')).toBeVisible();
+    await expect(sidepanel.locator('#max-total-bdt')).toBeVisible();
+    await expect(sidepanel.locator('#force-dom-mode')).toBeVisible();
     await expect(sidepanel.locator('#max-budget')).toHaveCount(0);
 
     // Switch to Schedule Later tab and verify quick preset populates schedule input
@@ -175,11 +197,14 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     });
     expect(authResponse).toMatchObject({ ok: true, authenticated: false });
 
-    // 8. Verify Activity Log recorded live sync & drop watcher events
-    await sidepanel.getByRole('button', { name: /Activity Log/i }).click();
-    await expect(sidepanel.getByText(/Synced live catalog:/i)).toBeVisible();
-    await expect(sidepanel.getByText(/Drop Watcher active/i)).toBeVisible();
-    await expect(sidepanel.getByText(/Drop Watcher \/ Sniper stopped/i)).toBeVisible();
+    // 8. Verify Standing Orders Dashboard is removed and Redacted Audit & Log records events
+    await expect(sidepanel.getByTestId('standing-orders-dashboard')).toHaveCount(0);
+    await sidepanel.getByRole('button', { name: /Redacted Audit & Log/i }).click();
+    await expect(sidepanel.getByText(/Synced live catalog:/i).first()).toBeVisible();
+    await expect(sidepanel.getByText(/Drop Watcher active/i).first()).toBeVisible();
+    await expect(
+      sidepanel.getByText(/Drop Watcher \/ Sniper stopped|Sniper paused: session expired/i).first()
+    ).toBeVisible();
 
     // 9. Verify zero console / page errors and zero horizontal overflow
     const overflow = await sidepanel.evaluate(

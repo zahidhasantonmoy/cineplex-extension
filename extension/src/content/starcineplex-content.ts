@@ -1,4 +1,4 @@
-import { selectOptimalSeats } from '../lib/seatSelector';
+import { calculateSeatsTotalPaisa, selectOptimalSeats } from '../lib/seatSelector';
 import {
   API_BASE,
   SITE_BASE,
@@ -18,6 +18,7 @@ import {
 } from '../lib/validators';
 
 const AUTO_CHECKOUT_KEY = 'sc_autobooker_checkout';
+const DOM_BOOKING_JOB_KEY = 'sc_dom_booking_job';
 const CHECKOUT_HANDOFF_TTL_MS = 120_000;
 const TURNSTILE_ALERT_DELAY_MS = 8_000;
 const MAX_LOCK_ATTEMPTS = 5;
@@ -27,6 +28,97 @@ interface PendingCheckoutConfig {
   paymentMethod: PaymentMethod;
   autoClickPay: boolean;
   createdAt: number;
+}
+
+interface DomBookingJob {
+  showId: string;
+  seatIds: string[];
+  count: number;
+  category: string;
+  zone: SeatZone;
+  fallbackToAnyCategory: boolean;
+  allowNonContiguous: boolean;
+  reason: string;
+  createdAt: number;
+}
+
+function showHud(
+  mode: 'api' | 'dom',
+  step: string,
+  detail: string,
+  tone: 'info' | 'warn' | 'success' | 'error' = 'info'
+): void {
+  try {
+    let host = document.getElementById('sc-autobooker-hud-host');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'sc-autobooker-hud-host';
+      host.style.cssText =
+        'position:fixed;bottom:16px;right:16px;z-index:2147483647;font-family:system-ui,-apple-system,sans-serif;';
+      document.documentElement.appendChild(host);
+    }
+    const shadow = host.shadowRoot ?? host.attachShadow({ mode: 'open' });
+    shadow.textContent = '';
+
+    const box = document.createElement('div');
+    const borderCol =
+      tone === 'success' ? '#34d399' : tone === 'warn' ? '#fbbf24' : '#f43f5e';
+    box.style.cssText = `min-width:260px;max-width:340px;background:rgba(9,9,11,0.94);color:#f4f4f5;border:1.5px solid ${borderCol};border-radius:14px;padding:10px 14px;box-shadow:0 12px 32px rgba(0,0,0,0.55);backdrop-filter:blur(8px);`;
+
+    const header = document.createElement('div');
+    header.style.cssText =
+      'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;';
+
+    const badge = document.createElement('span');
+    badge.textContent = mode === 'dom' ? 'DOM FALLBACK' : 'API MODE';
+    badge.style.cssText = `font-size:10px;font-weight:800;letter-spacing:0.06em;padding:2px 7px;border-radius:999px;background:${
+      mode === 'dom' ? '#f59e0b' : '#10b981'
+    };color:#09090b;`;
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '×';
+    closeBtn.style.cssText =
+      'background:none;border:none;color:#a1a1aa;font-size:16px;cursor:pointer;line-height:1;padding:0 2px;';
+    closeBtn.addEventListener('click', () => host?.remove());
+
+    header.appendChild(badge);
+    header.appendChild(closeBtn);
+
+    const titleEl = document.createElement('div');
+    titleEl.textContent = step;
+    titleEl.style.cssText = 'font-size:12px;font-weight:700;color:#ffffff;';
+
+    const detailEl = document.createElement('div');
+    detailEl.textContent = detail;
+    detailEl.style.cssText = 'font-size:11px;color:#d4d4d8;margin-top:2px;';
+
+    box.appendChild(header);
+    box.appendChild(titleEl);
+    box.appendChild(detailEl);
+    shadow.appendChild(box);
+
+    void chrome.runtime
+      .sendMessage({ type: 'DOM_HUD_EVENT', payload: { mode, step, detail } })
+      .catch(() => {});
+  } catch {
+    // Ignore HUD render errors
+  }
+}
+
+function reportContentError(
+  title: string,
+  message: string,
+  source: 'content' | 'checkout' = 'content',
+  notify = true
+): void {
+  showHud('dom', title, message, 'error');
+  void chrome.runtime
+    .sendMessage({
+      type: 'RUNTIME_ERROR',
+      payload: { title, message, source, notify },
+    })
+    .catch(() => {});
 }
 
 async function getBearerToken(): Promise<{ token: string; source?: string } | null> {
@@ -141,9 +233,28 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
       ),
     15_000
   );
-  if (!termsCheckbox) return;
+  if (!termsCheckbox) {
+    const currentPath = window.location.pathname;
+    if (currentPath.startsWith('/login')) {
+      reportContentError(
+        'Checkout Redirected to Login',
+        'Session expired during checkout — please Sign In and retry.',
+        'checkout',
+        true
+      );
+    } else {
+      reportContentError(
+        'Checkout Page Not Ready',
+        `Terms checkbox not found on ${currentPath}. Check the browser tab for errors.`,
+        'checkout',
+        true
+      );
+    }
+    return;
+  }
 
   // 1. Wait explicitly for the target payment method radio (methods load asynchronously!)
+  showHud('dom', 'Checkout Auto-Fill', 'Selecting payment method & accepting terms...', 'info');
   const targetLabel =
     config.paymentMethod === 'sslcommerz-banglaqr' ? /bangla\s*qr/i : /cards\s*&\s*more/i;
 
@@ -169,14 +280,37 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
     }
   } else if (config.paymentMethod === 'sslcommerz-banglaqr') {
     // Never accidentally submit Card payment if user explicitly requested Bangla QR!
+    reportContentError(
+      'Bangla QR Option Unavailable',
+      'Could not find Bangla QR payment radio on /checkout — select payment method manually.',
+      'checkout',
+      true
+    );
     return;
   }
 
   // 2. Fill phone input ONLY if user provided a valid phone & field is empty
   if (config.phone && isValidBdPhone(config.phone)) {
-    const phoneInput = document.querySelector<HTMLInputElement>('input#tenant-checkout-phone');
-    if (phoneInput && !phoneInput.value.trim()) {
-      setReactInputValue(phoneInput, config.phone);
+    const phoneInput = await waitForElement<HTMLInputElement>(
+      () =>
+        document.querySelector<HTMLInputElement>('input#tenant-checkout-phone') ??
+        document.querySelector<HTMLInputElement>('input[type="tel"]') ??
+        document.querySelector<HTMLInputElement>('input[name*="phone" i]') ??
+        document.querySelector<HTMLInputElement>('input[placeholder*="mobile" i]') ??
+        document.querySelector<HTMLInputElement>('input[placeholder*="phone" i]'),
+      3_000
+    );
+    if (phoneInput) {
+      if (!phoneInput.value.trim()) {
+        setReactInputValue(phoneInput, config.phone);
+      }
+    } else {
+      reportContentError(
+        'Phone Input Not Found',
+        'Could not locate the mobile number field on /checkout — enter your number manually.',
+        'checkout',
+        true
+      );
     }
   }
 
@@ -202,7 +336,15 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
     );
 
   if (payButton && !payButton.disabled) {
+    showHud('dom', 'Submitting Checkout', 'Clicking Pay button now...', 'success');
     payButton.click();
+  } else {
+    reportContentError(
+      'Pay Button Disabled',
+      'Auto-click Pay could not proceed because the Pay button is missing or disabled on /checkout.',
+      'checkout',
+      true
+    );
   }
 }
 
@@ -317,12 +459,16 @@ async function fillLoginFormAndMonitorTurnstile(payload: {
   return { ok: true };
 }
 
+let monitoredBanglaQrTxnId: string | null = null;
+
 async function monitorBanglaQrOnReturnPage(): Promise<void> {
   if (!window.location.pathname.startsWith('/payment/return')) return;
   const params = new URLSearchParams(window.location.search);
   const txnId = params.get('txnId');
   const channel = params.get('channel');
   if (!txnId || channel !== 'banglaqr') return;
+  if (monitoredBanglaQrTxnId === txnId) return;
+  monitoredBanglaQrTxnId = txnId;
 
   const auth = await getBearerToken();
   if (!auth) return;
@@ -424,17 +570,56 @@ async function executeBooking(payload: {
   phone: string;
   paymentMethod: PaymentMethod;
   autoClickPay: boolean;
+  forceDomMode?: boolean;
+  requireConfirmBeforeCheckout?: boolean;
+  maxTotalPaisa?: number;
   retryOptions?: {
     count: number;
     category: string;
     zone: SeatZone;
     fallbackToAnyCategory: boolean;
+    allowNonContiguous?: boolean;
     pricing: ShowPricing[];
   };
 }): Promise<BookingExecutionResponse> {
   const validation = validateBookingPayload(payload);
   if (!validation.valid) {
     return { ok: false, error: validation.error };
+  }
+
+  let candidateSeats = sanitizeSeatIds(payload.seatIds);
+
+  const launchDomFallback = (reason: string): BookingExecutionResponse => {
+    const job: DomBookingJob = {
+      showId: payload.showId,
+      seatIds: candidateSeats,
+      count: payload.retryOptions?.count ?? candidateSeats.length,
+      category: payload.retryOptions?.category ?? 'any',
+      zone: payload.retryOptions?.zone ?? 'middle',
+      fallbackToAnyCategory: payload.retryOptions?.fallbackToAnyCategory ?? true,
+      allowNonContiguous: payload.retryOptions?.allowNonContiguous ?? false,
+      reason,
+      createdAt: Date.now(),
+    };
+    sessionStorage.setItem(DOM_BOOKING_JOB_KEY, JSON.stringify(job));
+    sessionStorage.setItem(
+      AUTO_CHECKOUT_KEY,
+      JSON.stringify({
+        phone: (payload.phone ?? '').trim(),
+        paymentMethod: payload.paymentMethod,
+        autoClickPay: payload.autoClickPay,
+        createdAt: Date.now(),
+      } satisfies PendingCheckoutConfig)
+    );
+    showHud('dom', 'Switching to DOM Mode', `${reason} → Opening seat map...`, 'warn');
+    setTimeout(() => {
+      window.location.href = `${SITE_BASE}/shows/${payload.showId}/seats`;
+    }, 120);
+    return { ok: true, checkoutNavigated: true, domFallbackReason: reason };
+  };
+
+  if (payload.forceDomMode) {
+    return launchDomFallback('Force DOM Mode enabled');
   }
 
   const auth = await getBearerToken();
@@ -445,47 +630,84 @@ async function executeBooking(payload: {
     };
   }
 
-  let candidateSeats = sanitizeSeatIds(payload.seatIds);
   const excludedSeats = new Set<string>();
   const ticketId = crypto.randomUUID();
 
-  // Warm inventory affinity cookie (kichole_inv_aff)
-  await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/availability`, {
-    method: 'GET',
-    credentials: 'include',
-    headers: { Accept: 'application/json' },
-  });
+  // FR-06: Revalidate seat availability & total price immediately before locking
+  let verifiedTotalPaisa = 0;
+  try {
+    const preCheckRes = await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/availability`, {
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    });
+    if (preCheckRes.ok && payload.retryOptions?.pricing?.length) {
+      const preAvail = (await preCheckRes.json()) as AvailabilityResponse;
+      const matchedSeats = preAvail.seats.filter((s) =>
+        candidateSeats.includes(s.seatId.toUpperCase())
+      );
+      verifiedTotalPaisa = calculateSeatsTotalPaisa(matchedSeats, payload.retryOptions.pricing);
+      if (
+        payload.maxTotalPaisa &&
+        payload.maxTotalPaisa > 0 &&
+        verifiedTotalPaisa > payload.maxTotalPaisa
+      ) {
+        return {
+          ok: false,
+          error: `Revalidated price ৳${verifiedTotalPaisa / 100} exceeds cap ৳${payload.maxTotalPaisa / 100}.`,
+        };
+      }
+    }
+  } catch {
+    return launchDomFallback('Availability API unreachable');
+  }
 
   // High-traffic resilient lock loop: retries up to 5x on 409 seat-steal or 429/5xx bursts
   let locked = false;
   let lastError = 'Seat lock failed.';
 
   for (let attempt = 1; attempt <= MAX_LOCK_ATTEMPTS; attempt++) {
-    const lockRes = await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/lock-seats`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        Authorization: `Bearer ${auth.token}`,
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: JSON.stringify({
-        ticketId,
-        bookingId: ticketId,
-        seatIds: candidateSeats,
-      }),
-    });
+    let lockRes: Response;
+    try {
+      lockRes = await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/lock-seats`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          ticketId,
+          bookingId: ticketId,
+          seatIds: candidateSeats,
+        }),
+      });
+    } catch {
+      return launchDomFallback('Lock API network error');
+    }
 
     if (lockRes.ok) {
       locked = true;
       break;
     }
 
+    if (lockRes.status === 401) {
+      return {
+        ok: false,
+        error: 'JWT session expired (401). Please Sign In again and retry.',
+      };
+    }
+
+    if (lockRes.status === 403 || lockRes.status >= 500) {
+      return launchDomFallback(`Lock API returned ${lockRes.status}`);
+    }
+
     const errText = await lockRes.text().catch(() => '');
     lastError = `Seat lock failed (${lockRes.status}): ${errText || 'Seats may already be taken.'}`;
 
-    // Peak-traffic 429 / 5xx backoff retry
-    if (lockRes.status === 429 || lockRes.status >= 500) {
+    // Peak-traffic 429 backoff retry
+    if (lockRes.status === 429) {
       const retryAfter = Number.parseInt(lockRes.headers.get('Retry-After') ?? '', 10);
       const waitMs = Number.isFinite(retryAfter)
         ? Math.min(1500, retryAfter * 1000)
@@ -518,11 +740,20 @@ async function executeBooking(payload: {
         category: payload.retryOptions.category,
         zone: payload.retryOptions.zone,
         fallbackToAnyCategory: payload.retryOptions.fallbackToAnyCategory,
+        allowNonContiguous: payload.retryOptions.allowNonContiguous ?? false,
       });
 
       if (!nextPick || nextPick.seatIds.length === 0) {
         break;
       }
+      if (
+        payload.maxTotalPaisa &&
+        payload.maxTotalPaisa > 0 &&
+        nextPick.totalPaisa > payload.maxTotalPaisa
+      ) {
+        break;
+      }
+      verifiedTotalPaisa = nextPick.totalPaisa;
       candidateSeats = nextPick.seatIds;
       continue;
     }
@@ -547,19 +778,26 @@ async function executeBooking(payload: {
       ticketId,
       seatIds: candidateSeats,
     }),
-  });
+  }).catch(() => null);
 
+  if (!extendRes) {
+    return launchDomFallback('Extend lock network error');
+  }
   if (!extendRes.ok) {
-    await fetch(`${API_BASE}/inventory/api/shows/${payload.showId}/release-seats`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        Authorization: `Bearer ${auth.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ ticketId, bookingId: ticketId, seatIds: candidateSeats }),
-    }).catch(() => {});
-    return { ok: false, error: `Failed to extend seat lock (${extendRes.status}).` };
+    if (extendRes.status === 401) {
+      return {
+        ok: false,
+        error: 'JWT session expired during extend-lock (401). Please Sign In again.',
+      };
+    }
+    if (extendRes.status === 403 || extendRes.status >= 500) {
+      return launchDomFallback(`Extend lock returned ${extendRes.status}`);
+    }
+    const extErr = await extendRes.text().catch(() => '');
+    return {
+      ok: false,
+      error: `Extend lock failed (${extendRes.status}): ${extErr || 'Could not extend seat hold.'}`,
+    };
   }
 
   const extendData = (await extendRes.json()) as {
@@ -589,6 +827,27 @@ async function executeBooking(payload: {
   };
   sessionStorage.setItem(AUTO_CHECKOUT_KEY, JSON.stringify(pendingConfig));
 
+  if (payload.requireConfirmBeforeCheckout) {
+    showHud(
+      'api',
+      'Split Seats Locked!',
+      `Holding ${lockedSeats.join(', ')} — confirm in Side Panel to proceed to payment.`,
+      'warn'
+    );
+    return {
+      ok: true,
+      hold: {
+        showId: payload.showId,
+        ticketId,
+        seatIds: lockedSeats,
+        expiresAt: extendData.extendedUntil,
+        totalPaisa: verifiedTotalPaisa,
+      },
+      checkoutNavigated: false,
+      requiresConfirmation: true,
+    };
+  }
+
   setTimeout(() => {
     window.location.href = `${SITE_BASE}/checkout?lang=en`;
   }, 80);
@@ -600,7 +859,7 @@ async function executeBooking(payload: {
       ticketId,
       seatIds: lockedSeats,
       expiresAt: extendData.extendedUntil,
-      totalPaisa: 0,
+      totalPaisa: verifiedTotalPaisa,
     },
     checkoutNavigated: true,
   };
@@ -702,6 +961,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  if (message?.type === 'SHOW_STATUS_HUD' && message.payload) {
+    const p = message.payload as { mode: 'api' | 'dom'; step: string; detail: string };
+    showHud(p.mode ?? 'api', p.step, p.detail, p.mode === 'dom' ? 'warn' : 'success');
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message?.type === 'CHECK_AUTH') {
     void getBearerToken()
       .then(async (auth): Promise<AuthCheckResponse> => {
@@ -745,6 +1011,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
+  if (message?.type === 'PROCEED_TO_CHECKOUT' && message.payload) {
+    const p = message.payload as {
+      phone: string;
+      paymentMethod: PaymentMethod;
+      autoClickPay: boolean;
+    };
+    sessionStorage.setItem(
+      AUTO_CHECKOUT_KEY,
+      JSON.stringify({
+        phone: (p.phone ?? '').trim(),
+        paymentMethod: p.paymentMethod,
+        autoClickPay: p.autoClickPay,
+        createdAt: Date.now(),
+      } satisfies PendingCheckoutConfig)
+    );
+    showHud('api', 'Proceeding to Checkout', 'Navigating to /checkout?lang=en...', 'success');
+    setTimeout(() => {
+      window.location.href = `${SITE_BASE}/checkout?lang=en`;
+    }, 60);
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (message?.type === 'RELEASE_HOLD') {
     void releaseHold(message.payload)
       .catch((err) => ({
@@ -768,5 +1057,133 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-checkPendingCheckoutOnLoad();
-void monitorBanglaQrOnReturnPage();
+async function resumeDomBookingIfPending(): Promise<void> {
+  if (!window.location.pathname.includes('/seats')) return;
+  const raw = sessionStorage.getItem(DOM_BOOKING_JOB_KEY);
+  if (!raw) return;
+  sessionStorage.removeItem(DOM_BOOKING_JOB_KEY);
+
+  let job: DomBookingJob;
+  try {
+    job = JSON.parse(raw) as DomBookingJob;
+  } catch {
+    return;
+  }
+  if (Date.now() - job.createdAt > CHECKOUT_HANDOFF_TTL_MS) return;
+
+  showHud('dom', 'DOM Seat Map Active', `Waiting for seat grid (${job.reason})...`, 'warn');
+
+  const firstSeat = await waitForElement<HTMLButtonElement>(
+    () => document.querySelector<HTMLButtonElement>('[role="grid"] button[role="gridcell"][data-seat-id]'),
+    15_000
+  );
+  if (!firstSeat) {
+    reportContentError('DOM Fallback Failed', 'Seat grid did not load in time on /seats.', 'content', true);
+    return;
+  }
+
+  const domButtons = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[role="grid"] button[role="gridcell"][data-seat-id]')
+  );
+
+  // Pick target seats if still available in DOM, otherwise compute best open seats from DOM
+  const availableButtons = domButtons.filter(
+    (btn) => btn.getAttribute('data-seat-state') === 'available' && !btn.disabled
+  );
+  const availMap = new Map<string, HTMLButtonElement>();
+  for (const b of availableButtons) {
+    const id = b.getAttribute('data-seat-id')?.toUpperCase();
+    if (id) availMap.set(id, b);
+  }
+
+  let toClick: HTMLButtonElement[] = [];
+  if (job.seatIds.length > 0 && job.seatIds.every((id) => availMap.has(id.toUpperCase()))) {
+    toClick = job.seatIds.map((id) => availMap.get(id.toUpperCase())!);
+  } else {
+    toClick = availableButtons
+      .filter((b) => {
+        if (job.category === 'any') return true;
+        return (b.getAttribute('data-category') ?? '').toLowerCase() === job.category.toLowerCase();
+      })
+      .slice(0, job.count);
+    if (toClick.length < job.count && job.fallbackToAnyCategory) {
+      toClick = availableButtons.slice(0, job.count);
+    }
+  }
+
+  if (toClick.length === 0) {
+    reportContentError('No Open Seats in DOM', 'All matching seats were taken on the seat map.', 'content', true);
+    return;
+  }
+
+  const clickedIds: string[] = [];
+  for (const btn of toClick) {
+    const seatId = btn.getAttribute('data-seat-id') ?? '';
+    clickedIds.push(seatId);
+    btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    btn.style.outline = '2px solid #fbbf24';
+    showHud('dom', `Clicking Seat ${seatId}`, `Selecting ${clickedIds.join(', ')} in DOM...`, 'info');
+    btn.click();
+    await new Promise((r) => setTimeout(r, 350));
+  }
+
+  // Wait for Continue button to become enabled, then click -> /checkout?lang=en
+  const continueBtn = await waitForElement<HTMLButtonElement>(() => {
+    const b =
+      document.querySelector<HTMLButtonElement>('button[aria-label^="Proceed to checkout"]') ??
+      Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((el) =>
+        /^\s*Continue\s*$/i.test(el.textContent ?? '')
+      ) ??
+      null;
+    return b && !b.disabled ? b : null;
+  }, 8_000);
+
+  if (continueBtn) {
+    showHud('dom', 'Clicking Continue', `Proceeding to /checkout with ${clickedIds.join(', ')}...`, 'success');
+    continueBtn.click();
+
+    // Next.js App Router navigates client-side (/seats -> /checkout) without reloading content.js!
+    const navDeadline = Date.now() + 10_000;
+    while (Date.now() < navDeadline) {
+      if (window.location.pathname.startsWith('/checkout')) {
+        checkPendingCheckoutOnLoad();
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    reportContentError(
+      'Checkout Navigation Timeout',
+      'Clicked Continue on /seats, but /checkout did not load within 10s.',
+      'checkout',
+      true
+    );
+  } else {
+    reportContentError(
+      'Continue Button Disabled',
+      'Could not click Continue on /seats — verify seat selection or login state.',
+      'content',
+      true
+    );
+  }
+}
+
+function handleRouteTransition(): void {
+  checkPendingCheckoutOnLoad();
+  void resumeDomBookingIfPending();
+  void monitorBanglaQrOnReturnPage();
+}
+
+function startSpaRouteWatcher(): void {
+  let lastHref = window.location.href;
+  const checkRoute = () => {
+    if (window.location.href !== lastHref) {
+      lastHref = window.location.href;
+      handleRouteTransition();
+    }
+  };
+  window.addEventListener('popstate', checkRoute);
+  setInterval(checkRoute, 300);
+}
+
+handleRouteTransition();
+startSpaRouteWatcher();

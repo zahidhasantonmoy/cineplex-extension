@@ -4,15 +4,52 @@ import type { ShowFormat, Showtime, TimeWindow } from './types';
 export interface ShowMatchOptions {
   shows: Showtime[];
   movieId: string;
+  /** Extra movie IDs resolved from a title keyword (used only if movieId has no bookable shows). */
+  keywordMovieIds?: string[];
   primaryVenueId: string;
   backupVenueIds?: string[];
   preferredShowId?: string;
   preferredDate?: string;
+  dateMode?: 'exact' | 'any-open' | 'weekend';
   preferredTimeWindow?: TimeWindow;
   preferredFormat?: ShowFormat;
+  /** Ranked formats (first = most wanted). Overrides preferredFormat ordering when set. */
+  formatPriority?: string[];
+  hallFilter?: string;
   minSeats: number;
   cascadeFallback?: boolean;
   now?: Date;
+}
+
+/** Bangladesh weekend = Friday & Saturday (Asia/Dhaka date string YYYY-MM-DD). */
+export function isWeekendDate(dateStr: string): boolean {
+  const d = new Date(`${dateStr}T12:00:00+06:00`);
+  if (Number.isNaN(d.getTime())) return false;
+  const dow = d.getUTCDay();
+  return dow === 5 || dow === 6;
+}
+
+/** Resolve movie IDs whose title contains the keyword (case-insensitive). */
+export function resolveKeywordMovieIds(
+  movies: { id: string; title?: { en?: string; bn?: string } }[],
+  keyword?: string
+): string[] {
+  const kw = (keyword ?? '').trim().toLowerCase();
+  if (!kw) return [];
+  return movies
+    .filter((m) => `${m.title?.en ?? ''} ${m.title?.bn ?? ''}`.toLowerCase().includes(kw))
+    .map((m) => m.id);
+}
+
+function formatRank(showFormat: string, priority?: string[]): number {
+  if (!priority || priority.length === 0) return 0;
+  const idx = priority.findIndex((f) => f.toUpperCase() === showFormat.toUpperCase());
+  return idx === -1 ? priority.length : idx;
+}
+
+function matchesHall(hallId: string, hallFilter?: string): boolean {
+  if (!hallFilter || !hallFilter.trim()) return true;
+  return hallId.toLowerCase().includes(hallFilter.trim().toLowerCase());
 }
 
 function matchesFormat(showFormat: string, preferred: ShowFormat): boolean {
@@ -37,25 +74,42 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
   const {
     shows,
     movieId,
+    keywordMovieIds = [],
     primaryVenueId,
     backupVenueIds = [],
     preferredShowId,
-    preferredDate,
+    preferredDate: rawPreferredDate,
+    dateMode = 'exact',
     preferredTimeWindow = 'any',
     preferredFormat = 'any',
+    formatPriority,
+    hallFilter = '',
     minSeats,
     cascadeFallback = true,
     now = new Date(),
   } = options;
 
-  const bookableForMovie = shows
-    .filter(
-      (s) =>
-        (!movieId || s.movieId === movieId) &&
-        isShowBookable(s, now) &&
-        s.availableSeats >= Math.max(1, minSeats)
-    )
-    .sort((a, b) => `${a.date}T${a.time}`.localeCompare(`${b.date}T${b.time}`));
+  const preferredDate = dateMode === 'exact' ? rawPreferredDate : undefined;
+
+  const passesBase = (s: Showtime) =>
+    matchesHall(s.hallId, hallFilter) &&
+    isShowBookable(s, now) &&
+    s.availableSeats >= Math.max(1, minSeats) &&
+    (dateMode !== 'weekend' || isWeekendDate(s.date));
+
+  const sortShows = (a: Showtime, b: Showtime) =>
+    formatRank(a.format, formatPriority) - formatRank(b.format, formatPriority) ||
+    `${a.date}T${a.time}`.localeCompare(`${b.date}T${b.time}`);
+
+  let bookableForMovie = shows
+    .filter((s) => (!movieId || s.movieId === movieId) && passesBase(s))
+    .sort(sortShows);
+
+  if (bookableForMovie.length === 0 && keywordMovieIds.length > 0) {
+    bookableForMovie = shows
+      .filter((s) => keywordMovieIds.includes(s.movieId) && passesBase(s))
+      .sort(sortShows);
+  }
 
   if (bookableForMovie.length === 0) return null;
 

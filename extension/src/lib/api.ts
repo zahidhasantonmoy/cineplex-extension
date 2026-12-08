@@ -2,6 +2,7 @@ import {
   API_BASE,
   STAR_CINEPLEX_ORG_ID,
   type AvailabilityResponse,
+  type Hall,
   type Movie,
   type Showtime,
   type TimeWindow,
@@ -117,6 +118,13 @@ export async function fetchVenues(fetchFn: typeof fetch = fetch): Promise<Venue[
   return unwrapArray<Venue>(raw)
     .filter((v) => v && v.isActive !== false)
     .sort((a, b) => (a.name?.en ?? '').localeCompare(b.name?.en ?? ''));
+}
+
+export async function fetchHalls(fetchFn: typeof fetch = fetch): Promise<Hall[]> {
+  const raw = await fetchJson<unknown>(`${getApiBase()}/catalog/api/halls`, { fetchFn });
+  return unwrapArray<Hall>(raw).sort((a, b) =>
+    (a.name?.en ?? '').localeCompare(b.name?.en ?? '', undefined, { numeric: true })
+  );
 }
 
 export async function fetchActiveMovies(fetchFn: typeof fetch = fetch): Promise<Movie[]> {

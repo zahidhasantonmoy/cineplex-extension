@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findBestShowtimeCascade } from '../lib/showMatcher';
+import { findBestShowtimeCascade, isWeekendDate, resolveKeywordMovieIds } from '../lib/showMatcher';
 import type { Showtime } from '../lib/types';
 
 const NOW = new Date('2026-12-08T08:00:00+06:00');
@@ -116,5 +116,68 @@ describe('findBestShowtimeCascade', () => {
     });
     expect(fallback?.tier).toBe('tier2-primary-any-time');
     expect(fallback?.show.id).toBe('show-2d');
+  });
+
+  it('ranks formats by priority (IMAX before 2D)', () => {
+    const shows = [
+      makeShow({ id: 'show-2d', format: '2D', time: '10:00' }),
+      makeShow({ id: 'show-imax', format: 'IMAX', time: '21:00' }),
+    ];
+    const res = findBestShowtimeCascade({
+      shows,
+      movieId: 'movie-doomsday',
+      primaryVenueId: 'venue-bsc',
+      formatPriority: ['IMAX', '2D'],
+      minSeats: 2,
+      now: NOW,
+    });
+    expect(res?.show.id).toBe('show-imax');
+  });
+
+  it('weekend mode keeps only Fri/Sat shows', () => {
+    const shows = [
+      makeShow({ id: 'show-wed', date: '2026-12-16' }),
+      makeShow({ id: 'show-fri', date: '2026-12-18' }),
+    ];
+    const res = findBestShowtimeCascade({
+      shows,
+      movieId: 'movie-doomsday',
+      primaryVenueId: 'venue-bsc',
+      dateMode: 'weekend',
+      minSeats: 2,
+      now: NOW,
+    });
+    expect(res?.show.id).toBe('show-fri');
+    expect(isWeekendDate('2026-12-16')).toBe(false);
+  });
+
+  it('any-open date mode ignores the preferred date', () => {
+    const shows = [makeShow({ id: 'show-later', date: '2026-12-20' })];
+    const res = findBestShowtimeCascade({
+      shows,
+      movieId: 'movie-doomsday',
+      primaryVenueId: 'venue-bsc',
+      preferredDate: '2026-12-18',
+      dateMode: 'any-open',
+      minSeats: 2,
+      cascadeFallback: false,
+      now: NOW,
+    });
+    expect(res?.show.id).toBe('show-later');
+  });
+
+  it('falls back to title keyword movies when selected movie has no shows', () => {
+    const shows = [makeShow({ id: 'show-kw', movieId: 'movie-new' })];
+    const ids = resolveKeywordMovieIds([{ id: 'movie-new', title: { en: 'Dune: Part Three' } }], 'dune');
+    expect(ids).toEqual(['movie-new']);
+    const res = findBestShowtimeCascade({
+      shows,
+      movieId: 'movie-doomsday',
+      keywordMovieIds: ids,
+      primaryVenueId: 'venue-bsc',
+      minSeats: 2,
+      now: NOW,
+    });
+    expect(res?.show.id).toBe('show-kw');
   });
 });
