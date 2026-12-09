@@ -12,6 +12,8 @@ export interface ShowMatchOptions {
   preferredDate?: string;
   dateMode?: 'exact' | 'any-open' | 'weekend';
   preferredTimeWindow?: TimeWindow;
+  preferredTimeRangeStart?: string;
+  preferredTimeRangeEnd?: string;
   preferredFormat?: ShowFormat;
   /** Ranked formats (first = most wanted). Overrides preferredFormat ordering when set. */
   formatPriority?: string[];
@@ -81,6 +83,8 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
     preferredDate: rawPreferredDate,
     dateMode = 'exact',
     preferredTimeWindow = 'any',
+    preferredTimeRangeStart,
+    preferredTimeRangeEnd,
     preferredFormat = 'any',
     formatPriority,
     hallFilter = '',
@@ -133,7 +137,7 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
   const tier1 = primaryShows.find(
     (s) =>
       (!preferredDate || s.date === preferredDate) &&
-      matchesTimeWindow(s.time, preferredTimeWindow) &&
+      matchesTimeWindow(s.time, preferredTimeWindow, preferredTimeRangeStart, preferredTimeRangeEnd) &&
       matchesFormat(s.format, preferredFormat)
   );
   if (tier1) {
@@ -167,7 +171,7 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
       backupShows.find(
         (s) =>
           (!preferredDate || s.date === preferredDate) &&
-          matchesTimeWindow(s.time, preferredTimeWindow) &&
+          matchesTimeWindow(s.time, preferredTimeWindow, preferredTimeRangeStart, preferredTimeRangeEnd) &&
           matchesFormat(s.format, preferredFormat)
       ) ??
       backupShows.find((s) => matchesFormat(s.format, preferredFormat)) ??

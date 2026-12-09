@@ -180,4 +180,40 @@ describe('findBestShowtimeCascade', () => {
     });
     expect(res?.show.id).toBe('show-kw');
   });
+
+  it('matches shows within custom time range', () => {
+    const shows = [
+      makeShow({ id: 'show-early', time: '11:30' }),
+      makeShow({ id: 'show-in-range', time: '16:15' }),
+      makeShow({ id: 'show-late', time: '21:00' }),
+    ];
+    const res = findBestShowtimeCascade({
+      shows,
+      movieId: 'movie-doomsday',
+      primaryVenueId: 'venue-bsc',
+      preferredDate: '2026-12-18',
+      preferredTimeWindow: 'custom',
+      preferredTimeRangeStart: '15:00',
+      preferredTimeRangeEnd: '19:30',
+      minSeats: 2,
+      cascadeFallback: false,
+      now: NOW,
+    });
+    expect(res?.show.id).toBe('show-in-range');
+    expect(res?.tier).toBe('tier1-primary-slot');
+
+    const noMatch = findBestShowtimeCascade({
+      shows,
+      movieId: 'movie-doomsday',
+      primaryVenueId: 'venue-bsc',
+      preferredDate: '2026-12-18',
+      preferredTimeWindow: 'custom',
+      preferredTimeRangeStart: '12:00',
+      preferredTimeRangeEnd: '14:00',
+      minSeats: 2,
+      cascadeFallback: false,
+      now: NOW,
+    });
+    expect(noMatch).toBeNull();
+  });
 });

@@ -69,6 +69,14 @@ describe('api client helpers', () => {
     expect(matchesTimeWindow('14:00', 'afternoon')).toBe(true);
     expect(matchesTimeWindow('19:30', 'evening')).toBe(true);
     expect(matchesTimeWindow('19:30', 'any')).toBe(true);
+    expect(matchesTimeWindow('14:30', 'custom', '14:00', '18:00')).toBe(true);
+    expect(matchesTimeWindow('14:00', 'custom', '14:00', '18:00')).toBe(true);
+    expect(matchesTimeWindow('18:00', 'custom', '14:00', '18:00')).toBe(true);
+    expect(matchesTimeWindow('13:59', 'custom', '14:00', '18:00')).toBe(false);
+    expect(matchesTimeWindow('18:01', 'custom', '14:00', '18:00')).toBe(false);
+    expect(matchesTimeWindow('23:30', 'custom', '22:00', '02:00')).toBe(true);
+    expect(matchesTimeWindow('01:00', 'custom', '22:00', '02:00')).toBe(true);
+    expect(matchesTimeWindow('12:00', 'custom', '22:00', '02:00')).toBe(false);
   });
 
   it('computes RTT-compensated server clock offset from HTTP Date header', () => {

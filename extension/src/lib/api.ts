@@ -154,8 +154,37 @@ export async function fetchActiveMovies(fetchFn: typeof fetch = fetch): Promise<
   });
 }
 
-export function matchesTimeWindow(time24: string, window: TimeWindow): boolean {
+function parseTimeToMinutes(time24?: string): number | null {
+  if (!time24) return null;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(time24.trim());
+  if (!match) return null;
+  const h = Number.parseInt(match[1], 10);
+  const m = Number.parseInt(match[2], 10);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export function matchesTimeWindow(
+  time24: string,
+  window: TimeWindow,
+  customStart?: string,
+  customEnd?: string
+): boolean {
   if (window === 'any') return true;
+  if (window === 'custom') {
+    const showMins = parseTimeToMinutes(time24);
+    if (showMins === null) return true;
+    const startMins = parseTimeToMinutes(customStart);
+    const endMins = parseTimeToMinutes(customEnd);
+    if (startMins === null && endMins === null) return true;
+    if (startMins !== null && endMins === null) return showMins >= startMins;
+    if (startMins === null && endMins !== null) return showMins <= endMins;
+    if (startMins! <= endMins!) {
+      return showMins >= startMins! && showMins <= endMins!;
+    }
+    // Overnight range (e.g. 22:00 to 02:00)
+    return showMins >= startMins! || showMins <= endMins!;
+  }
   const hour = Number.parseInt(time24.split(':')[0] ?? '0', 10);
   if (Number.isNaN(hour)) return true;
   if (window === 'morning') return hour < 12;

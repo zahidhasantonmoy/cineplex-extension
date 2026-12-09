@@ -114,6 +114,8 @@ const DEFAULT_PREFS: BookingPreferences = {
   showId: '',
   preferredFormat: 'any',
   timeWindow: 'any',
+  timeRangeStart: '14:00',
+  timeRangeEnd: '21:00',
   hallFilter: '',
   category: 'any',
   seatCount: 2,
@@ -703,13 +705,21 @@ export function App() {
       .filter(
         (s) =>
           (!prefs.date || s.date === prefs.date) &&
-          matchesTimeWindow(s.time, prefs.timeWindow) &&
+          matchesTimeWindow(s.time, prefs.timeWindow, prefs.timeRangeStart, prefs.timeRangeEnd) &&
           (prefs.preferredFormat === 'any' ||
             s.format.toUpperCase() === prefs.preferredFormat.toUpperCase()) &&
           (!prefs.hallFilter || s.hallId === prefs.hallFilter)
       )
       .sort((a, b) => a.time.localeCompare(b.time));
-  }, [showsForMovieAndBranch, prefs.date, prefs.timeWindow, prefs.preferredFormat, prefs.hallFilter]);
+  }, [
+    showsForMovieAndBranch,
+    prefs.date,
+    prefs.timeWindow,
+    prefs.timeRangeStart,
+    prefs.timeRangeEnd,
+    prefs.preferredFormat,
+    prefs.hallFilter,
+  ]);
 
   useEffect(() => {
     if (showsForDate.length === 0) {
@@ -1767,23 +1777,78 @@ export function App() {
               <select
                 id="time-window-select"
                 value={prefs.timeWindow}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const nextWindow = e.target.value as TimeWindow;
                   setPrefs((p) => ({
                     ...p,
-                    timeWindow: e.target.value as TimeWindow,
+                    timeWindow: nextWindow,
+                    timeRangeStart: p.timeRangeStart || '14:00',
+                    timeRangeEnd: p.timeRangeEnd || '21:00',
                     showId: '',
                     manualSeatIds: [],
-                  }))
-                }
+                  }));
+                }}
                 className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
               >
                 <option value="any">Any Time</option>
                 <option value="morning">Morning (&lt;12 PM)</option>
                 <option value="afternoon">Afternoon (12–5 PM)</option>
                 <option value="evening">Evening (5 PM+)</option>
+                <option value="custom">Custom Range (From – To)</option>
               </select>
             </div>
           </div>
+
+          {prefs.timeWindow === 'custom' && (
+            <div className="space-y-2 rounded-xl border border-amber-500/30 bg-zinc-950/70 p-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div className="space-y-1">
+                  <label htmlFor="time-range-start" className="text-[11px] font-medium text-zinc-300">
+                    From Time
+                  </label>
+                  <input
+                    id="time-range-start"
+                    type="time"
+                    value={prefs.timeRangeStart ?? ''}
+                    onChange={(e) =>
+                      setPrefs((p) => ({
+                        ...p,
+                        timeRangeStart: e.target.value,
+                        showId: '',
+                        manualSeatIds: [],
+                      }))
+                    }
+                    className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-amber-400"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="time-range-end" className="text-[11px] font-medium text-zinc-300">
+                    To Time
+                  </label>
+                  <input
+                    id="time-range-end"
+                    type="time"
+                    value={prefs.timeRangeEnd ?? ''}
+                    onChange={(e) =>
+                      setPrefs((p) => ({
+                        ...p,
+                        timeRangeEnd: e.target.value,
+                        showId: '',
+                        manualSeatIds: [],
+                      }))
+                    }
+                    className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono text-xs text-zinc-100 outline-none focus:border-amber-400"
+                  />
+                </div>
+              </div>
+              <p className="text-[10px] text-amber-300/90">
+                Active range:{' '}
+                {prefs.timeRangeStart ? formatShowTime12h(prefs.timeRangeStart) : 'Any'} –{' '}
+                {prefs.timeRangeEnd ? formatShowTime12h(prefs.timeRangeEnd) : 'Any'} ·{' '}
+                {showsForDate.length} matching show(s)
+              </p>
+            </div>
+          )}
 
           {/* Upcoming-release options: title keyword, date mode, ranked formats */}
           <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5">

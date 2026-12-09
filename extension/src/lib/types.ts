@@ -94,7 +94,7 @@ export interface AvailabilityResponse {
 
 export type SeatZone = 'middle' | 'back' | 'front' | 'any';
 export type PaymentMethod = 'sslcommerz-banglaqr' | 'sslcommerz';
-export type TimeWindow = 'any' | 'morning' | 'afternoon' | 'evening';
+export type TimeWindow = 'any' | 'morning' | 'afternoon' | 'evening' | 'custom';
 export type ShowFormat = 'any' | '2D' | '3D';
 
 export type OrderStatus =
@@ -115,6 +115,8 @@ export interface StandingOrder {
   backupVenueIds: string[];
   date: string;
   timeWindow: TimeWindow;
+  timeRangeStart?: string; // "HH:MM" 24h when timeWindow === 'custom'
+  timeRangeEnd?: string; // "HH:MM" 24h when timeWindow === 'custom'
   preferredFormat: ShowFormat;
   hallFilter: string; // '' = any hall
   category: string;
@@ -175,6 +177,8 @@ export interface BookingPreferences {
   showId: string;
   preferredFormat: ShowFormat;
   timeWindow: TimeWindow;
+  timeRangeStart?: string; // "HH:MM" 24h when timeWindow === 'custom'
+  timeRangeEnd?: string; // "HH:MM" 24h when timeWindow === 'custom'
   hallFilter: string;
   category: string; // 'any' or exact category slug e.g. 'premium', 'semi-recliner'
   seatCount: number;
