@@ -114,6 +114,7 @@ export function DashboardPage({ username, onLogout, onSessionExpired }: Dashboar
     createTask,
     runTaskNow,
     toggleTaskStatus,
+    releaseHold,
     deleteTask,
   } = useTasks(handleAuthUpdated, pushError);
 
@@ -395,12 +396,14 @@ export function DashboardPage({ username, onLogout, onSessionExpired }: Dashboar
         category,
         seatCount,
         zone,
+        manualSeatIds: manualSeatIds.length > 0 ? manualSeatIds : undefined,
         allowNonContiguous,
         fallbackToAnyCategory,
         cascadeFallback,
         maxTotalPaisa: maxTotalBdt > 0 ? Math.round(maxTotalBdt * 100) : 0,
         phone,
         paymentMethod,
+        status: runImmediately ? 'paused' : 'scheduled',
         scheduledAt: runImmediately ? new Date().toISOString() : scheduledIso,
       });
 
@@ -1176,7 +1179,17 @@ export function DashboardPage({ username, onLogout, onSessionExpired }: Dashboar
           {/* Right Column: Payment QR/Link, Seat Map, Tasks, Logs */}
           <div className="space-y-4 lg:col-span-6">
             {activeHandoff && (
-              <PaymentHandoffCard handoff={activeHandoff} onDismiss={() => setActiveHandoff(null)} />
+              <PaymentHandoffCard
+                handoff={activeHandoff}
+                onReleaseHold={async (id) => {
+                  try {
+                    await releaseHold(id);
+                  } catch (err) {
+                    reportClientError('release-hold', err);
+                  }
+                }}
+                onDismiss={() => setActiveHandoff(null)}
+              />
             )}
 
             <MiniSeatMap

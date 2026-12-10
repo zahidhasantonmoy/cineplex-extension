@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import { API_BASE, SITE_BASE, STAR_CINEPLEX_ORG_ID, } from '../core/types.js';
 import { isValidUuid } from '../core/validators.js';
-const FALLBACK_PAYMENT_ACTION_HASH = '400b778dca3988ccce65332d7d27710d41b04e6900';
+const FALLBACK_PAYMENT_ACTION_HASH = '40b4ce00c5abe1cc8267719b6037dc504023f51e88';
 export class CineplexApiError extends Error {
     status;
     constructor(message, status) {
@@ -256,6 +257,7 @@ export async function verifyAndExchangeSession(params) {
     };
 }
 export async function lockSeats(params) {
+    const ticketId = params.ticketId ?? randomUUID();
     const headers = {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${params.accessToken}`,
@@ -263,21 +265,69 @@ export async function lockSeats(params) {
     if (params.affinityCookie) {
         headers.Cookie = params.affinityCookie;
     }
-    const { data } = await fetchJson(`${API_BASE}/inventory/api/shows/${params.showId}/lock-seats`, {
+    await fetchJson(`${API_BASE}/inventory/api/shows/${params.showId}/lock-seats`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
+            ticketId,
+            bookingId: ticketId,
             seatIds: params.seatIds,
-            lockType: 'online',
-            mode: 'replace',
         }),
     });
     return {
-        ticketId: data.ticketId,
-        bookingId: data.bookingId ?? data.ticketId,
-        expiresAt: data.expiresAt,
-        seatsLocked: data.seatsLocked ?? params.seatIds,
+        ticketId,
+        bookingId: ticketId,
+        seatsLocked: params.seatIds,
     };
+}
+export async function extendLock(params) {
+    const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+    };
+    if (params.affinityCookie) {
+        headers.Cookie = params.affinityCookie;
+    }
+    const { data } = await fetchJson(`${API_BASE}/inventory/api/shows/${params.showId}/extend-lock`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+            ticketId: params.ticketId,
+            seatIds: params.seatIds,
+        }),
+    });
+    return {
+        extendedUntil: data.extendedUntil,
+        seatsExtended: data.seatsExtended?.length ? data.seatsExtended : params.seatIds,
+    };
+}
+export async function cancelPaymentIntent(params) {
+    await fetch(`${API_BASE}/ticketing/api/payments/${encodeURIComponent(params.txnId)}/cancel?lockTicketId=${encodeURIComponent(params.ticketId)}&keepHold=false`, {
+        method: 'POST',
+        headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.accessToken}`,
+            Origin: SITE_BASE,
+            Referer: `${SITE_BASE}/`,
+        },
+        body: '{}',
+    }).catch(() => null);
+}
+export async function releaseSeats(params) {
+    const { data } = await fetchJson(`${API_BASE}/inventory/api/shows/${params.showId}/release-seats`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${params.accessToken}`,
+        },
+        body: JSON.stringify({
+            ticketId: params.ticketId,
+            bookingId: params.ticketId,
+            seatIds: params.seatIds,
+        }),
+    });
+    return { count: data.count ?? params.seatIds.length };
 }
 async function discoverCheckoutActionHash(cookieHeader) {
     try {
@@ -287,19 +337,23 @@ async function discoverCheckoutActionHash(cookieHeader) {
         if (!htmlRes.ok)
             return FALLBACK_PAYMENT_ACTION_HASH;
         const html = await htmlRes.text();
-        const inlineMatch = /400[a-f0-9]{37}/.exec(html);
-        if (inlineMatch)
-            return inlineMatch[0];
-        const scriptUrls = Array.from(html.matchAll(/src="(\/_next\/static\/chunks\/[^"]+\.js)"/g)).map((m) => `${SITE_BASE}${m[1]}`);
-        for (const scriptUrl of scriptUrls.slice(0, 12)) {
-            const jsText = await fetch(scriptUrl)
-                .then((r) => (r.ok ? r.text() : ''))
-                .catch(() => '');
-            if (jsText.includes('sslcommerz-banglaqr') || jsText.includes('lockTicketId')) {
-                const hashMatch = /([0-9a-f]{40,42})/.exec(jsText.slice(Math.max(0, jsText.indexOf('lockTicketId') - 400), jsText.indexOf('lockTicketId') + 400));
-                if (hashMatch)
-                    return hashMatch[1];
-            }
+        const scriptUrls = Array.from(new Set(Array.from(html.matchAll(/(\/_next\/static\/chunks\/[^"\\]+\.js)/g)).map((m) => `${SITE_BASE}${m[1]}`)));
+        const chunks = await Promise.all(scriptUrls.slice(0, 35).map((url) => fetch(url)
+            .then((r) => (r.ok ? r.text() : ''))
+            .catch(() => '')));
+        for (const jsText of chunks) {
+            if (!jsText.includes('createServerReference'))
+                continue;
+            const directMatch = /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startDirectPayment"/.exec(jsText);
+            if (directMatch)
+                return directMatch[1];
+        }
+        for (const jsText of chunks) {
+            if (!jsText.includes('createServerReference'))
+                continue;
+            const tenantMatch = /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startTenantPayment"/.exec(jsText);
+            if (tenantMatch)
+                return tenantMatch[1];
         }
     }
     catch {

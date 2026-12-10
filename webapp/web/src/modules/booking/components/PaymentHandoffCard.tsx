@@ -6,10 +6,17 @@ import { formatBdt, formatShowTime12h } from '@/shared/utils/formatters';
 
 interface PaymentHandoffCardProps {
   handoff: PaymentHandoff;
+  releasing?: boolean;
+  onReleaseHold?: (taskId: string) => Promise<unknown>;
   onDismiss: () => void;
 }
 
-export function PaymentHandoffCard({ handoff, onDismiss }: PaymentHandoffCardProps) {
+export function PaymentHandoffCard({
+  handoff,
+  releasing = false,
+  onReleaseHold,
+  onDismiss,
+}: PaymentHandoffCardProps) {
   const [qrUrl, setQrUrl] = useState<string | null>(handoff.qrDataUrl ?? null);
   const [copied, setCopied] = useState(false);
 
@@ -110,6 +117,17 @@ export function PaymentHandoffCard({ handoff, onDismiss }: PaymentHandoffCardPro
           Open Payment
         </a>
       </div>
+
+      {onReleaseHold && handoff.taskId && handoff.ticketId && (
+        <button
+          type="button"
+          disabled={releasing}
+          onClick={() => void onReleaseHold(handoff.taskId!)}
+          className="w-full rounded-xl border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs font-semibold text-rose-300 transition hover:bg-rose-900/40 disabled:opacity-50"
+        >
+          {releasing ? 'Releasing Hold...' : 'Release Seat Hold'}
+        </button>
+      )}
     </section>
   );
 }

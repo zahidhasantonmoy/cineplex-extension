@@ -137,6 +137,16 @@ export function useTasks(
     return res.task;
   }, []);
 
+  const releaseHold = useCallback(async (id: string) => {
+    const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${id}/release`, {
+      method: 'POST',
+      body: '{}',
+    });
+    setTasks((prev) => prev.map((t) => (t.id === id ? res.task : t)));
+    setActiveHandoff((curr) => (curr?.taskId === id ? null : curr));
+    return res.task;
+  }, []);
+
   const deleteTask = useCallback(async (id: string) => {
     await apiFetch<{ ok: boolean }>(`/api/tasks/${id}`, { method: 'DELETE' });
     setTasks((prev) => prev.filter((t) => t.id !== id));
@@ -151,6 +161,7 @@ export function useTasks(
     createTask,
     runTaskNow,
     toggleTaskStatus,
+    releaseHold,
     deleteTask,
   };
 }

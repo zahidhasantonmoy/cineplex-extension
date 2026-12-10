@@ -10,7 +10,7 @@ import { isValidBdPhone, isValidPaymentMethod, isValidUuid } from './core/valida
 import { AppDatabase } from './db.js';
 import { clearSessionCookie, getAppCredentials, getSessionFromRequest, setSessionCookie, signAppSessionToken, verifyAppLogin, } from './services/appAuth.js';
 import { startInteractiveBrowserLogin } from './services/browserAuth.js';
-import { fetchActiveMovies, fetchHalls, fetchShowAvailability, fetchShows, fetchVenues, verifyAndExchangeSession, } from './services/cineplexClient.js';
+import { cancelPaymentIntent, fetchActiveMovies, fetchHalls, fetchShowAvailability, fetchShows, fetchVenues, releaseSeats, verifyAndExchangeSession, } from './services/cineplexClient.js';
 import { EventsHub } from './services/eventsHub.js';
 import { TaskScheduler } from './services/scheduler.js';
 import { sendTelegramMessage } from './services/telegram.js';
@@ -334,6 +334,7 @@ async function main() {
             category: b.category ?? 'any',
             seatCount: Math.max(1, Math.min(10, Number(b.seatCount ?? 2))),
             zone: b.zone ?? 'middle',
+            manualSeatIds: Array.isArray(b.manualSeatIds) && b.manualSeatIds.length > 0 ? b.manualSeatIds : undefined,
             allowNonContiguous: Boolean(b.allowNonContiguous),
             fallbackToAnyCategory: b.fallbackToAnyCategory ?? true,
             cascadeFallback: b.cascadeFallback ?? true,
@@ -414,6 +415,58 @@ async function main() {
         events.broadcast('task_updated', updated);
         return { task: updated };
     });
+    app.post('/api/tasks/:id/release', async (req, reply) => {
+        const task = db.getTask(req.params.id);
+        if (!task) {
+            return reply.code(404).send({
+                error: 'Task not found',
+                detail: `No task exists with ID ${req.params.id}.`,
+                code: 'TASK_NOT_FOUND',
+            });
+        }
+        const h = task.handoff;
+        if (h?.showId && h?.ticketId && h?.seatIds?.length) {
+            const s = db.getSettings();
+            const session = await verifyAndExchangeSession({
+                kcSessionCookie: s.kcSessionCookie,
+                manualAccessToken: s.manualAccessToken,
+            });
+            if (session.accessToken) {
+                if (h.txnId) {
+                    await cancelPaymentIntent({
+                        txnId: h.txnId,
+                        ticketId: h.ticketId,
+                        accessToken: session.accessToken,
+                    });
+                }
+                await releaseSeats({
+                    showId: h.showId,
+                    ticketId: h.ticketId,
+                    seatIds: h.seatIds,
+                    accessToken: session.accessToken,
+                }).catch(() => null);
+            }
+        }
+        const updated = {
+            ...task,
+            status: 'cancelled',
+            statusReason: 'Hold released by user',
+            handoff: undefined,
+            updatedAt: new Date().toISOString(),
+        };
+        db.saveTask(updated);
+        events.broadcast('task_updated', updated);
+        const logEntry = db.addAuditLog({
+            id: randomUUID(),
+            taskId: task.id,
+            level: 'info',
+            action: 'HOLD_RELEASED',
+            message: `Released hold for "${task.label}".`,
+            createdAt: new Date().toISOString(),
+        });
+        events.broadcast('audit_log', logEntry);
+        return { task: updated };
+    });
     app.delete('/api/tasks/:id', async (req) => {
         const deleted = db.deleteTask(req.params.id);
         if (deleted)
@@ -438,6 +491,15 @@ async function main() {
         app.setNotFoundHandler((_req, reply) => {
             return reply.sendFile('index.html');
         });
+    }
+    // Auto-verify .env KC_SESSION_COOKIE on startup if present
+    const bootSettings = db.getSettings();
+    if (bootSettings.kcSessionCookie) {
+        const { authState } = await verifyAndExchangeSession({
+            kcSessionCookie: bootSettings.kcSessionCookie,
+        });
+        db.updateSettings({ authState });
+        console.log(`Startup SC session check: ${authState.authenticated ? `Active (${authState.user?.email ?? authState.mode})` : authState.error}`);
     }
     scheduler.start();
     const shutdown = async () => {

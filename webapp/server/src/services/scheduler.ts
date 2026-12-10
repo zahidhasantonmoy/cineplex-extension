@@ -7,6 +7,8 @@ import type { AuditLogEntry, BookingTask, PaymentHandoff } from '../core/types.j
 import { formatBdt } from '../core/validators.js';
 import type { AppDatabase } from '../db.js';
 import {
+  CineplexApiError,
+  extendLock,
   fetchActiveMovies,
   fetchBanglaQrPayload,
   fetchShowAvailability,
@@ -31,6 +33,7 @@ function describeTimePreference(task: BookingTask): string {
 export class TaskScheduler {
   private timer: ReturnType<typeof setInterval> | null = null;
   private isTicking = false;
+  private activeTaskIds = new Set<string>();
 
   constructor(
     private readonly db: AppDatabase,
@@ -93,6 +96,9 @@ export class TaskScheduler {
   }
 
   async runTaskNow(taskId: string): Promise<BookingTask | null> {
+    if (this.activeTaskIds.has(taskId)) {
+      return this.db.getTask(taskId);
+    }
     const task = this.db.getTask(taskId);
     if (!task) return null;
     const running = this.updateTask(task, {
@@ -129,7 +135,7 @@ export class TaskScheduler {
         }
 
         // 2. Execute when scheduled time arrives
-        if (nowMs >= targetMs) {
+        if (nowMs >= targetMs && !this.activeTaskIds.has(task.id)) {
           const activeTask =
             task.status === 'scheduled'
               ? this.updateTask(task, {
@@ -180,6 +186,16 @@ export class TaskScheduler {
   }
 
   private async executeBookingTask(task: BookingTask): Promise<void> {
+    if (this.activeTaskIds.has(task.id)) return;
+    this.activeTaskIds.add(task.id);
+    try {
+      await this.executeBookingTaskInner(task);
+    } finally {
+      this.activeTaskIds.delete(task.id);
+    }
+  }
+
+  private async executeBookingTaskInner(task: BookingTask): Promise<void> {
     const settings = this.db.getSettings();
     const session = await verifyAndExchangeSession({
       kcSessionCookie: settings.kcSessionCookie,
@@ -243,13 +259,14 @@ export class TaskScheduler {
         return;
       }
 
-      const { availability, affinityCookie } = await fetchShowAvailability(match.show.id);
-      const seatPick = selectOptimalSeats({
+      let { availability, affinityCookie } = await fetchShowAvailability(match.show.id);
+      let seatPick = selectOptimalSeats({
         seats: availability.seats,
         pricing: match.show.pricing,
         count: task.seatCount,
         category: task.category,
         zone: task.zone,
+        manualSeatIds: task.manualSeatIds,
         fallbackToAnyCategory: task.fallbackToAnyCategory,
         allowNonContiguous: task.allowNonContiguous,
         allowSplitWithConfirm: true,
@@ -269,17 +286,73 @@ export class TaskScheduler {
         return;
       }
 
-      const lockRes = await lockSeats({
+      // 5-attempt resilient lock loop (handles 409/400 seat-steal & 429 bursts like the extension)
+      const ticketId = randomUUID();
+      const excludedSeats = new Set<string>();
+      let candidateSeats = seatPick.seatIds;
+      let totalPaisa = seatPick.totalPaisa;
+      let lockRes: { ticketId: string; bookingId: string; seatsLocked: string[] } | null = null;
+
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        try {
+          lockRes = await lockSeats({
+            showId: match.show.id,
+            seatIds: candidateSeats,
+            accessToken: session.accessToken,
+            affinityCookie,
+            ticketId,
+          });
+          break;
+        } catch (lockErr) {
+          const status = lockErr instanceof CineplexApiError ? lockErr.status : 0;
+          if (status === 429 && attempt < 5) {
+            await new Promise((r) => setTimeout(r, 400));
+            continue;
+          }
+          if ((status === 409 || status === 400) && attempt < 5 && !task.manualSeatIds?.length) {
+            candidateSeats.forEach((s) => excludedSeats.add(s.toUpperCase()));
+            const fresh = await fetchShowAvailability(match.show.id);
+            affinityCookie = fresh.affinityCookie ?? affinityCookie;
+            const remaining = fresh.availability.seats.filter(
+              (s) => !excludedSeats.has(s.seatId.toUpperCase())
+            );
+            const nextPick = selectOptimalSeats({
+              seats: remaining,
+              pricing: match.show.pricing,
+              count: task.seatCount,
+              category: task.category,
+              zone: task.zone,
+              fallbackToAnyCategory: task.fallbackToAnyCategory,
+              allowNonContiguous: task.allowNonContiguous,
+              allowSplitWithConfirm: true,
+            });
+            if (!nextPick) throw lockErr;
+            if (task.maxTotalPaisa > 0 && nextPick.totalPaisa > task.maxTotalPaisa) throw lockErr;
+            candidateSeats = nextPick.seatIds;
+            totalPaisa = nextPick.totalPaisa;
+            continue;
+          }
+          throw lockErr;
+        }
+      }
+
+      if (!lockRes) {
+        throw new Error('Seat lock failed after retries.');
+      }
+
+      const extendRes = await extendLock({
         showId: match.show.id,
-        seatIds: seatPick.seatIds,
+        ticketId: lockRes.ticketId,
+        seatIds: lockRes.seatsLocked,
         accessToken: session.accessToken,
         affinityCookie,
       });
+      const lockedSeats = extendRes.seatsExtended;
 
       this.log(
         'success',
         'SEATS_LOCKED',
-        `Locked ${lockRes.seatsLocked.join(', ')} for ${match.show.date} ${formatShowTime12h(match.show.time)} (${match.reason}).`,
+        `Locked & extended ${lockedSeats.join(', ')} for ${match.show.date} ${formatShowTime12h(match.show.time)} (${match.reason}).`,
         task.id
       );
 
@@ -288,12 +361,14 @@ export class TaskScheduler {
 
       let handoff: PaymentHandoff = {
         channel: task.paymentMethod === 'sslcommerz-banglaqr' ? 'banglaqr' : 'sslcommerz',
+        taskId: task.id,
+        ticketId: lockRes.ticketId,
         url: 'https://starcineplex.com/checkout?lang=en',
-        amountPaisa: seatPick.totalPaisa,
-        expiresAt: lockRes.expiresAt,
+        amountPaisa: totalPaisa,
+        expiresAt: extendRes.extendedUntil,
         status: 'Held',
         showId: match.show.id,
-        seatIds: lockRes.seatsLocked,
+        seatIds: lockedSeats,
         movieTitle,
         venueName,
         showDate: match.show.date,
@@ -304,11 +379,11 @@ export class TaskScheduler {
         const checkout = await initiateCheckoutPayment({
           kcSessionCookie: settings.kcSessionCookie,
           showId: match.show.id,
-          seatIds: lockRes.seatsLocked,
+          seatIds: lockedSeats,
           lockTicketId: lockRes.ticketId,
           psp: task.paymentMethod,
           phone: task.phone || '01700000000',
-          shownTotalPaisa: seatPick.totalPaisa,
+          shownTotalPaisa: totalPaisa,
         });
 
         if (checkout.ok && checkout.checkoutUrl) {
@@ -323,8 +398,8 @@ export class TaskScheduler {
 
             if (qrRes.qrPayload) {
               handoff.qrPayload = qrRes.qrPayload;
-              handoff.amountPaisa = qrRes.amountPaisa ?? seatPick.totalPaisa;
-              handoff.expiresAt = qrRes.payByUtc ?? lockRes.expiresAt;
+              handoff.amountPaisa = qrRes.amountPaisa ?? totalPaisa;
+              handoff.expiresAt = qrRes.payByUtc ?? extendRes.extendedUntil;
               handoff.status = qrRes.status ?? 'Pending';
               handoff.qrDataUrl = await QRCode.toDataURL(qrRes.qrPayload, {
                 width: 280,
@@ -341,11 +416,18 @@ export class TaskScheduler {
             task.id
           );
         }
+      } else {
+        this.log(
+          'warn',
+          'CHECKOUT_COOKIE_REQUIRED',
+          'Seats locked via Bearer token, but __Host-kc_session cookie is needed to auto-generate Bangla QR / SSLCommerz link. Opening /checkout fallback.',
+          task.id
+        );
       }
 
       const completedTask = this.updateTask(task, {
         status: 'held',
-        statusReason: `Seats locked (${lockRes.seatsLocked.join(', ')}) — ready for payment!`,
+        statusReason: `Seats locked (${lockedSeats.join(', ')}) — ready for payment!`,
         lastError: '',
         handoff,
       });
@@ -357,8 +439,8 @@ export class TaskScheduler {
         `• Movie: <b>${movieTitle}</b>\n` +
         `• Venue: ${venueName}\n` +
         `• Show: ${match.show.date} · ${formatShowTime12h(match.show.time)} (${match.show.format})\n` +
-        `• Seats: <b>${lockRes.seatsLocked.join(', ')}</b>\n` +
-        `• Total: <b>${formatBdt(handoff.amountPaisa ?? seatPick.totalPaisa)}</b>`;
+        `• Seats: <b>${lockedSeats.join(', ')}</b>\n` +
+        `• Total: <b>${formatBdt(handoff.amountPaisa ?? totalPaisa)}</b>`;
 
       if (handoff.qrPayload) {
         const tgRes = await sendTelegramQrPhoto(

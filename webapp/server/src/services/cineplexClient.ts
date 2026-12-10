@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import {
   API_BASE,
   SITE_BASE,
@@ -12,7 +13,7 @@ import {
 } from '../core/types.js';
 import { isValidUuid } from '../core/validators.js';
 
-const FALLBACK_PAYMENT_ACTION_HASH = '400b778dca3988ccce65332d7d27710d41b04e6900';
+const FALLBACK_PAYMENT_ACTION_HASH = '40b4ce00c5abe1cc8267719b6037dc504023f51e88';
 
 export class CineplexApiError extends Error {
   constructor(
@@ -307,11 +308,47 @@ export async function lockSeats(params: {
   seatIds: string[];
   accessToken: string;
   affinityCookie?: string;
+  ticketId?: string;
 }): Promise<{
   ticketId: string;
   bookingId: string;
-  expiresAt?: string;
   seatsLocked: string[];
+}> {
+  const ticketId = params.ticketId ?? randomUUID();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${params.accessToken}`,
+  };
+  if (params.affinityCookie) {
+    headers.Cookie = params.affinityCookie;
+  }
+
+  await fetchJson<unknown>(`${API_BASE}/inventory/api/shows/${params.showId}/lock-seats`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      ticketId,
+      bookingId: ticketId,
+      seatIds: params.seatIds,
+    }),
+  });
+
+  return {
+    ticketId,
+    bookingId: ticketId,
+    seatsLocked: params.seatIds,
+  };
+}
+
+export async function extendLock(params: {
+  showId: string;
+  ticketId: string;
+  seatIds: string[];
+  accessToken: string;
+  affinityCookie?: string;
+}): Promise<{
+  extendedUntil: string;
+  seatsExtended: string[];
 }> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -322,26 +359,66 @@ export async function lockSeats(params: {
   }
 
   const { data } = await fetchJson<{
-    ticketId: string;
-    bookingId?: string;
-    expiresAt?: string;
-    seatsLocked?: string[];
-  }>(`${API_BASE}/inventory/api/shows/${params.showId}/lock-seats`, {
+    extendedUntil: string;
+    seatsExtended?: string[];
+  }>(`${API_BASE}/inventory/api/shows/${params.showId}/extend-lock`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
+      ticketId: params.ticketId,
       seatIds: params.seatIds,
-      lockType: 'online',
-      mode: 'replace',
     }),
   });
 
   return {
-    ticketId: data.ticketId,
-    bookingId: data.bookingId ?? data.ticketId,
-    expiresAt: data.expiresAt,
-    seatsLocked: data.seatsLocked ?? params.seatIds,
+    extendedUntil: data.extendedUntil,
+    seatsExtended: data.seatsExtended?.length ? data.seatsExtended : params.seatIds,
   };
+}
+
+export async function cancelPaymentIntent(params: {
+  txnId: string;
+  ticketId: string;
+  accessToken: string;
+}): Promise<void> {
+  await fetch(
+    `${API_BASE}/ticketing/api/payments/${encodeURIComponent(params.txnId)}/cancel?lockTicketId=${encodeURIComponent(params.ticketId)}&keepHold=false`,
+    {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+        Origin: SITE_BASE,
+        Referer: `${SITE_BASE}/`,
+      },
+      body: '{}',
+    }
+  ).catch(() => null);
+}
+
+export async function releaseSeats(params: {
+  showId: string;
+  ticketId: string;
+  seatIds: string[];
+  accessToken: string;
+}): Promise<{ count: number }> {
+  const { data } = await fetchJson<{ count?: number }>(
+    `${API_BASE}/inventory/api/shows/${params.showId}/release-seats`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+      },
+      body: JSON.stringify({
+        ticketId: params.ticketId,
+        bookingId: params.ticketId,
+        seatIds: params.seatIds,
+      }),
+    }
+  );
+  return { count: data.count ?? params.seatIds.length };
 }
 
 async function discoverCheckoutActionHash(cookieHeader: string): Promise<string> {
@@ -351,22 +428,39 @@ async function discoverCheckoutActionHash(cookieHeader: string): Promise<string>
     });
     if (!htmlRes.ok) return FALLBACK_PAYMENT_ACTION_HASH;
     const html = await htmlRes.text();
-    const inlineMatch = /400[a-f0-9]{37}/.exec(html);
-    if (inlineMatch) return inlineMatch[0];
 
-    const scriptUrls = Array.from(html.matchAll(/src="(\/_next\/static\/chunks\/[^"]+\.js)"/g)).map(
-      (m) => `${SITE_BASE}${m[1]}`
+    const scriptUrls = Array.from(
+      new Set(
+        Array.from(html.matchAll(/(\/_next\/static\/chunks\/[^"\\]+\.js)/g)).map(
+          (m) => `${SITE_BASE}${m[1]}`
+        )
+      )
     );
-    for (const scriptUrl of scriptUrls.slice(0, 12)) {
-      const jsText = await fetch(scriptUrl)
-        .then((r) => (r.ok ? r.text() : ''))
-        .catch(() => '');
-      if (jsText.includes('sslcommerz-banglaqr') || jsText.includes('lockTicketId')) {
-        const hashMatch = /([0-9a-f]{40,42})/.exec(
-          jsText.slice(Math.max(0, jsText.indexOf('lockTicketId') - 400), jsText.indexOf('lockTicketId') + 400)
+
+    const chunks = await Promise.all(
+      scriptUrls.slice(0, 35).map((url) =>
+        fetch(url)
+          .then((r) => (r.ok ? r.text() : ''))
+          .catch(() => '')
+      )
+    );
+
+    for (const jsText of chunks) {
+      if (!jsText.includes('createServerReference')) continue;
+      const directMatch =
+        /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startDirectPayment"/.exec(
+          jsText
         );
-        if (hashMatch) return hashMatch[1];
-      }
+      if (directMatch) return directMatch[1];
+    }
+
+    for (const jsText of chunks) {
+      if (!jsText.includes('createServerReference')) continue;
+      const tenantMatch =
+        /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startTenantPayment"/.exec(
+          jsText
+        );
+      if (tenantMatch) return tenantMatch[1];
     }
   } catch {
     // fallback below

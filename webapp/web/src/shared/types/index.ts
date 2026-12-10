@@ -86,6 +86,8 @@ export type TaskStatus =
 
 export interface PaymentHandoff {
   channel: 'banglaqr' | 'sslcommerz';
+  taskId?: string;
+  ticketId?: string;
   txnId?: string;
   url: string;
   qrPayload?: string;
@@ -119,6 +121,7 @@ export interface BookingTask {
   category: string;
   seatCount: number;
   zone: SeatZone;
+  manualSeatIds?: string[];
   allowNonContiguous: boolean;
   fallbackToAnyCategory: boolean;
   cascadeFallback: boolean;

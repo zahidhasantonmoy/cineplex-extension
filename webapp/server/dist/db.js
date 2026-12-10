@@ -89,10 +89,11 @@ export class AppDatabase {
         }
         const envBot = process.env.TELEGRAM_BOT_TOKEN?.trim() ?? '';
         const envChat = process.env.TELEGRAM_CHAT_ID?.trim() ?? '';
+        const envKc = process.env.KC_SESSION_COOKIE?.trim() ?? '';
         const telegramFromEnv = Boolean(envBot && envChat);
         return {
-            kcSessionCookie: this.getSetting('kcSessionCookie') ?? process.env.KC_SESSION_COOKIE ?? '',
-            manualAccessToken: this.getSetting('manualAccessToken') ?? '',
+            kcSessionCookie: this.getSetting('kcSessionCookie')?.trim() || envKc,
+            manualAccessToken: this.getSetting('manualAccessToken')?.trim() || '',
             telegramBotToken: envBot || this.getSetting('telegramBotToken') || '',
             telegramChatId: envChat || this.getSetting('telegramChatId') || '',
             telegramFromEnv,
