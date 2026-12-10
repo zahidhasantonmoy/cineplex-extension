@@ -1,5 +1,31 @@
 import QRCode from 'qrcode';
-export async function sendTelegramMessage(botToken, chatId, text, inlineUrl) {
+function isTelegramButtonUrl(url) {
+    try {
+        const u = new URL(url);
+        if (u.protocol !== 'https:' && u.protocol !== 'http:')
+            return false;
+        const host = u.hostname.toLowerCase();
+        if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1') {
+            return false;
+        }
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+function buildInlineKeyboard(buttons) {
+    if (!buttons)
+        return undefined;
+    const list = Array.isArray(buttons) ? buttons : [buttons];
+    const valid = list.filter((b) => b?.url && isTelegramButtonUrl(b.url));
+    if (valid.length === 0)
+        return undefined;
+    return {
+        inline_keyboard: valid.map((b) => [{ text: b.label, url: b.url }]),
+    };
+}
+export async function sendTelegramMessage(botToken, chatId, text, inlineButtons) {
     if (!botToken.trim() || !chatId.trim()) {
         return { ok: false, error: 'Telegram bot token or chat ID is not configured.' };
     }
@@ -9,10 +35,9 @@ export async function sendTelegramMessage(botToken, chatId, text, inlineUrl) {
         parse_mode: 'HTML',
         disable_web_page_preview: false,
     };
-    if (inlineUrl?.url) {
-        body.reply_markup = {
-            inline_keyboard: [[{ text: inlineUrl.label, url: inlineUrl.url }]],
-        };
+    const markup = buildInlineKeyboard(inlineButtons);
+    if (markup) {
+        body.reply_markup = markup;
     }
     try {
         const res = await fetch(`https://api.telegram.org/bot${botToken.trim()}/sendMessage`, {
@@ -30,7 +55,7 @@ export async function sendTelegramMessage(botToken, chatId, text, inlineUrl) {
         return { ok: false, error: err instanceof Error ? err.message : 'Telegram request failed' };
     }
 }
-export async function sendTelegramQrPhoto(botToken, chatId, qrPayload, caption, fallbackUrl) {
+export async function sendTelegramQrPhoto(botToken, chatId, qrPayload, caption, inlineButtons) {
     if (!botToken.trim() || !chatId.trim()) {
         return { ok: false, error: 'Telegram bot token or chat ID is not configured.' };
     }
@@ -45,10 +70,12 @@ export async function sendTelegramQrPhoto(botToken, chatId, qrPayload, caption, 
         form.append('caption', caption);
         form.append('parse_mode', 'HTML');
         form.append('photo', new Blob([new Uint8Array(pngBuffer)], { type: 'image/png' }), 'bangla-qr.png');
-        if (fallbackUrl) {
-            form.append('reply_markup', JSON.stringify({
-                inline_keyboard: [[{ text: 'Open Payment Page', url: fallbackUrl }]],
-            }));
+        const normalizedButtons = typeof inlineButtons === 'string'
+            ? [{ label: 'Open Payment Page', url: inlineButtons }]
+            : inlineButtons;
+        const markup = buildInlineKeyboard(normalizedButtons);
+        if (markup) {
+            form.append('reply_markup', JSON.stringify(markup));
         }
         const res = await fetch(`https://api.telegram.org/bot${botToken.trim()}/sendPhoto`, {
             method: 'POST',

@@ -10,10 +10,11 @@ import { isValidBdPhone, isValidPaymentMethod, isValidUuid } from './core/valida
 import { AppDatabase } from './db.js';
 import { clearSessionCookie, getAppCredentials, getSessionFromRequest, setSessionCookie, signAppSessionToken, verifyAppLogin, } from './services/appAuth.js';
 import { startInteractiveBrowserLogin } from './services/browserAuth.js';
-import { cancelPaymentIntent, fetchActiveMovies, fetchHalls, fetchShowAvailability, fetchShows, fetchVenues, releaseSeats, verifyAndExchangeSession, } from './services/cineplexClient.js';
+import { cancelPaymentIntent, fetchActiveMovies, fetchHalls, fetchSeatMap, fetchShowAvailability, fetchShows, fetchVenues, releaseSeats, switchBanglaQrToCard, verifyAndExchangeSession, } from './services/cineplexClient.js';
 import { EventsHub } from './services/eventsHub.js';
 import { TaskScheduler } from './services/scheduler.js';
 import { sendTelegramMessage } from './services/telegram.js';
+import { TelegramBotController } from './services/telegramBot.js';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const envPath = resolve(__dirname, '../../.env');
 if (existsSync(envPath) && typeof process.loadEnvFile === 'function') {
@@ -26,6 +27,7 @@ if (existsSync(envPath) && typeof process.loadEnvFile === 'function') {
 }
 const PORT = Number.parseInt(process.env.PORT ?? '4100', 10);
 const HOST = process.env.HOST ?? '0.0.0.0';
+const APP_PUBLIC_URL = (process.env.APP_PUBLIC_URL?.trim() || `http://localhost:${PORT}`).replace(/\/+$/, '');
 function maskSecret(val) {
     const s = val.trim();
     if (!s)
@@ -43,6 +45,8 @@ function buildPublicSettings(db) {
         telegramChatId: s.telegramChatId,
         telegramConfigured: Boolean(s.telegramBotToken.trim() && s.telegramChatId.trim()),
         telegramFromEnv: s.telegramFromEnv,
+        appPublicUrl: APP_PUBLIC_URL,
+        appPublicUrlIsHttps: APP_PUBLIC_URL.startsWith('https://'),
         auth: s.authState,
         defaults: s.defaults,
     };
@@ -52,7 +56,8 @@ async function main() {
     await app.register(cors, { origin: true, credentials: true });
     const db = new AppDatabase(process.env.DATA_DIR ?? resolve(__dirname, '../../data'));
     const events = new EventsHub();
-    const scheduler = new TaskScheduler(db, events, 5_000);
+    const scheduler = new TaskScheduler(db, events, 5_000, APP_PUBLIC_URL);
+    const telegramBot = new TelegramBotController(db, events, APP_PUBLIC_URL);
     const emitError = (source, code, error, detail) => {
         events.broadcast('app_error', {
             id: randomUUID(),
@@ -79,7 +84,10 @@ async function main() {
             createdAt: new Date().toISOString(),
         });
         events.broadcast('audit_log', logEntry);
-        emitError('api', code, message, detail);
+        // Avoid double-reporting GET /api/catalog/* errors (the client handles them directly via reportClientError)
+        if (!(req.method === 'GET' && req.url.startsWith('/api/catalog/'))) {
+            emitError('api', code, message, detail);
+        }
         return reply.code(status).send({
             error: message,
             detail,
@@ -172,6 +180,80 @@ async function main() {
         }
         const { availability } = await fetchShowAvailability(req.params.showId);
         return availability;
+    });
+    app.get('/api/catalog/seat-maps/:seatMapId', async (req, reply) => {
+        if (!isValidUuid(req.params.seatMapId)) {
+            return reply.code(400).send({
+                error: 'Invalid seatMapId UUID',
+                detail: `Received "${req.params.seatMapId}", expected a valid UUID.`,
+                code: 'INVALID_SEAT_MAP_ID',
+            });
+        }
+        return fetchSeatMap(req.params.seatMapId);
+    });
+    app.get('/api/readiness', async () => {
+        const s = db.getSettings();
+        const t0 = Date.now();
+        const [session, showsRes] = await Promise.all([
+            verifyAndExchangeSession({
+                kcSessionCookie: s.kcSessionCookie,
+                manualAccessToken: s.manualAccessToken,
+            }).catch(() => ({
+                authState: { authenticated: false, mode: 'none', error: 'Auth check failed', lastCheckedAt: new Date().toISOString() },
+            })),
+            fetchShows().catch(() => null),
+        ]);
+        const apiLatencyMs = Date.now() - t0;
+        db.updateSettings({ authState: session.authState });
+        events.broadcast('auth_updated', session.authState);
+        const items = [
+            {
+                id: 'sc-auth',
+                label: 'Star Cineplex Session',
+                ok: Boolean(session.authState.authenticated),
+                detail: session.authState.authenticated
+                    ? `Active (${session.authState.user?.email ?? session.authState.mode})`
+                    : session.authState.error ?? 'Missing or expired — sign in via Settings',
+            },
+            {
+                id: 'kc-cookie',
+                label: 'Auto-Checkout Cookie (__Host-kc_session)',
+                ok: Boolean(s.kcSessionCookie.trim()),
+                detail: s.kcSessionCookie.trim()
+                    ? 'Present (Bangla QR & SSLCommerz link auto-generation enabled)'
+                    : 'Missing — needed to auto-generate QR / SSLCommerz link',
+            },
+            {
+                id: 'telegram',
+                label: 'Telegram Alerts & Bot Commands',
+                ok: Boolean(s.telegramBotToken.trim() && s.telegramChatId.trim()),
+                detail: s.telegramBotToken.trim() && s.telegramChatId.trim()
+                    ? 'Configured (.env) · /status /release /pause /resume active'
+                    : 'Not configured — add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in webapp/.env',
+            },
+            {
+                id: 'kichole-api',
+                label: 'Ki Chole Live API',
+                ok: Array.isArray(showsRes),
+                detail: Array.isArray(showsRes)
+                    ? `Reachable (${showsRes.length} live shows · ${apiLatencyMs}ms)`
+                    : 'Unreachable — check server internet connection',
+            },
+            {
+                id: 'public-url',
+                label: 'Public HTTPS URL (Telegram Buttons)',
+                ok: APP_PUBLIC_URL.startsWith('https://'),
+                detail: APP_PUBLIC_URL.startsWith('https://')
+                    ? `${APP_PUBLIC_URL} (inline buttons enabled)`
+                    : `${APP_PUBLIC_URL} (localhost: links appear in text; use HTTPS domain for tappable inline buttons)`,
+            },
+        ];
+        return {
+            ok: items.filter((i) => i.id !== 'public-url').every((i) => i.ok),
+            apiLatencyMs,
+            checkedAt: new Date().toISOString(),
+            items,
+        };
     });
     // --- Settings & Star Cineplex Session Token ---
     app.get('/api/settings', async () => buildPublicSettings(db));
@@ -302,6 +384,18 @@ async function main() {
     });
     // --- Tasks CRUD & Execution ---
     app.get('/api/tasks', async () => ({ tasks: db.listTasks() }));
+    app.get('/api/tasks/:id', async (req, reply) => {
+        const task = db.getTask(req.params.id);
+        if (!task) {
+            return reply.code(404).send({
+                error: 'Task not found',
+                detail: `No task exists with ID ${req.params.id}.`,
+                code: 'TASK_NOT_FOUND',
+            });
+        }
+        const logs = db.listAuditLogs(200).filter((l) => l.taskId === task.id);
+        return { task, logs };
+    });
     app.post('/api/tasks', async (req, reply) => {
         const b = req.body ?? {};
         const phone = typeof b.phone === 'string' ? b.phone.trim() : '';
@@ -311,6 +405,18 @@ async function main() {
                 detail: 'Phone must match 01[3-9]XXXXXXXX (11 digits) or be left blank.',
                 code: 'INVALID_PHONE',
             });
+        }
+        const requestedStatus = b.status ?? 'scheduled';
+        const rawScheduledAt = typeof b.scheduledAt === 'string' ? b.scheduledAt.trim() : '';
+        if (requestedStatus === 'scheduled') {
+            const parsedMs = rawScheduledAt ? Date.parse(rawScheduledAt) : Number.NaN;
+            if (!rawScheduledAt || Number.isNaN(parsedMs) || parsedMs <= Date.now() + 10_000) {
+                return reply.code(400).send({
+                    error: 'Future schedule time required',
+                    detail: 'Pick a Start At date & time at least 15 seconds in the future, or switch to Book Now (Instant).',
+                    code: 'INVALID_SCHEDULE_TIME',
+                });
+            }
         }
         const paymentMethod = isValidPaymentMethod(b.paymentMethod)
             ? b.paymentMethod
@@ -367,13 +473,20 @@ async function main() {
         // Send Telegram notification on task creation
         const s = db.getSettings();
         let telegramWarning;
+        const taskPageUrl = `${APP_PUBLIC_URL}/tasks/${task.id}`;
+        const liveSiteUrl = 'https://starcineplex.com/showtimes';
         if (s.telegramBotToken.trim() && s.telegramChatId.trim()) {
             const msg = `🆕 <b>New Booking Task Created</b>\n` +
                 `• Task: <b>${task.label}</b>\n` +
                 `• Date: ${task.date || task.dateMode} · Slot: ${slotDesc}\n` +
                 `• Seats: ${task.seatCount} (${task.zone})\n` +
-                `• Start: ${task.scheduledAt ? new Date(task.scheduledAt).toLocaleString() : 'Immediate'}`;
-            const tgRes = await sendTelegramMessage(s.telegramBotToken, s.telegramChatId, msg);
+                `• Start: ${task.scheduledAt ? new Date(task.scheduledAt).toLocaleString() : 'Immediate'}\n` +
+                `• Task Page: ${taskPageUrl}\n` +
+                `• Live Site: ${liveSiteUrl}`;
+            const tgRes = await sendTelegramMessage(s.telegramBotToken, s.telegramChatId, msg, [
+                { label: 'Open Task Page', url: taskPageUrl },
+                { label: 'Star Cineplex Live', url: liveSiteUrl },
+            ]);
             if (!tgRes.ok) {
                 telegramWarning = `Task created, but Telegram notification failed: ${tgRes.error}`;
                 emitError('telegram', 'TELEGRAM_CREATE_NOTIFY_FAIL', 'Task creation Telegram alert failed', tgRes.error ?? 'Unknown error');
@@ -467,6 +580,89 @@ async function main() {
         events.broadcast('audit_log', logEntry);
         return { task: updated };
     });
+    app.post('/api/tasks/:id/switch-to-card', async (req, reply) => {
+        const task = db.getTask(req.params.id);
+        if (!task || !task.handoff) {
+            return reply.code(404).send({
+                error: 'Active hold not found',
+                detail: 'Task has no active Bangla QR hold to switch.',
+                code: 'HOLD_NOT_FOUND',
+            });
+        }
+        const h = task.handoff;
+        if (!h.txnId || !h.ticketId || !h.showId || !h.seatIds?.length) {
+            return reply.code(400).send({
+                error: 'Cannot switch payment channel',
+                detail: 'Missing transaction ID or lock ticket ID on this hold.',
+                code: 'INVALID_HOLD_STATE',
+            });
+        }
+        const s = db.getSettings();
+        const session = await verifyAndExchangeSession({
+            kcSessionCookie: s.kcSessionCookie,
+            manualAccessToken: s.manualAccessToken,
+        });
+        if (!session.accessToken || !s.kcSessionCookie.trim()) {
+            return reply.code(401).send({
+                error: 'Session cookie required',
+                detail: 'Valid __Host-kc_session cookie is needed to switch Bangla QR to SSLCommerz.',
+                code: 'AUTH_REQUIRED',
+            });
+        }
+        const switched = await switchBanglaQrToCard({
+            txnId: h.txnId,
+            lockTicketId: h.ticketId,
+            accessToken: session.accessToken,
+            kcSessionCookie: s.kcSessionCookie,
+            showId: h.showId,
+            seatIds: h.seatIds,
+            phone: task.phone || '01700000000',
+            shownTotalPaisa: h.amountPaisa ?? 0,
+        });
+        if (!switched.ok || !switched.checkoutUrl) {
+            return reply.code(400).send({
+                error: 'Switch to SSLCommerz failed',
+                detail: switched.error ?? 'Could not switch payment channel.',
+                code: 'SWITCH_FAILED',
+            });
+        }
+        const nextHandoff = {
+            ...h,
+            channel: 'sslcommerz',
+            txnId: switched.txnId ?? h.txnId,
+            url: switched.checkoutUrl,
+            qrPayload: undefined,
+            qrDataUrl: undefined,
+            status: 'Pending',
+        };
+        const updated = {
+            ...task,
+            paymentMethod: 'sslcommerz',
+            statusReason: 'Switched Bangla QR → SSLCommerz Card Link (hold kept)!',
+            handoff: nextHandoff,
+            updatedAt: new Date().toISOString(),
+        };
+        db.saveTask(updated);
+        events.broadcast('task_updated', updated);
+        events.broadcast('handoff_ready', { taskId: updated.id, handoff: nextHandoff });
+        const logEntry = db.addAuditLog({
+            id: randomUUID(),
+            taskId: task.id,
+            level: 'success',
+            action: 'SWITCHED_TO_CARD',
+            message: `Switched Bangla QR to SSLCommerz link while keeping seat hold (${h.seatIds.join(', ')}).`,
+            createdAt: new Date().toISOString(),
+        });
+        events.broadcast('audit_log', logEntry);
+        const taskPageUrl = `${APP_PUBLIC_URL}/tasks/${updated.id}`;
+        if (s.telegramBotToken.trim() && s.telegramChatId.trim()) {
+            await sendTelegramMessage(s.telegramBotToken, s.telegramChatId, `💳 <b>Switched to SSLCommerz Link (Hold Kept!)</b>\n• Task: <b>${updated.label}</b>\n• Seats: <b>${h.seatIds.join(', ')}</b>\n• Payment Link: ${nextHandoff.url}\n• Task Page: ${taskPageUrl}`, [
+                { label: 'Pay Now (SSLCommerz)', url: nextHandoff.url },
+                { label: 'Open Task Page', url: taskPageUrl },
+            ]);
+        }
+        return { task: updated };
+    });
     app.delete('/api/tasks/:id', async (req) => {
         const deleted = db.deleteTask(req.params.id);
         if (deleted)
@@ -502,7 +698,9 @@ async function main() {
         console.log(`Startup SC session check: ${authState.authenticated ? `Active (${authState.user?.email ?? authState.mode})` : authState.error}`);
     }
     scheduler.start();
+    telegramBot.start();
     const shutdown = async () => {
+        telegramBot.stop();
         scheduler.stop();
         await app.close();
         db.close();

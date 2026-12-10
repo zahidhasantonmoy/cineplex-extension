@@ -6,6 +6,7 @@ import {
   type AuthSessionState,
   type AvailabilityResponse,
   type Hall,
+  type HallSeatMap,
   type Movie,
   type PaymentMethod,
   type Showtime,
@@ -80,49 +81,103 @@ function extractSetCookie(res: Response, name: string): string | undefined {
 
 async function fetchJson<T>(
   url: string,
-  init?: RequestInit & { timeoutMs?: number }
+  init?: RequestInit & { timeoutMs?: number; retries?: number }
 ): Promise<{ data: T; affinityCookie?: string }> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const maxAttempts = init?.retries ?? (method === 'GET' ? 3 : 1);
   const timeoutMs = init?.timeoutMs ?? 12_000;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      ...init,
-      headers: {
-        Accept: 'application/json',
-        Origin: SITE_BASE,
-        Referer: `${SITE_BASE}/`,
-        ...(init?.headers ?? {}),
-      },
-      signal: controller.signal,
-    });
-    const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      throw new CineplexApiError(
-        `API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`,
-        res.status
-      );
+  let lastErr: unknown;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        headers: {
+          Accept: 'application/json',
+          Origin: SITE_BASE,
+          Referer: `${SITE_BASE}/`,
+          ...(init?.headers ?? {}),
+        },
+        signal: controller.signal,
+      });
+      const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        const apiErr = new CineplexApiError(
+          `API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`,
+          res.status
+        );
+        const retryable = res.status === 429 || res.status >= 500;
+        if (retryable && attempt < maxAttempts) {
+          lastErr = apiErr;
+          await new Promise((r) => setTimeout(r, 300 * attempt + Math.floor(Math.random() * 200)));
+          continue;
+        }
+        throw apiErr;
+      }
+      const data = (await res.json()) as T;
+      return { data, affinityCookie };
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof CineplexApiError && err.status < 500 && err.status !== 429) {
+        throw err;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 300 * attempt + Math.floor(Math.random() * 200)));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
-    const data = (await res.json()) as T;
-    return { data, affinityCookie };
-  } finally {
-    clearTimeout(timer);
+  }
+  throw lastErr ?? new Error(`Failed to fetch ${url}`);
+}
+
+// Resilient in-memory cache for static catalog & transient upstream 5xx blips
+let cachedVenues: { data: Venue[]; at: number } | null = null;
+let cachedHalls: { data: Hall[]; at: number } | null = null;
+let cachedMovies: { data: Movie[]; at: number } | null = null;
+let cachedShows: { data: Showtime[]; at: number } | null = null;
+const cachedAvailability = new Map<
+  string,
+  { availability: AvailabilityResponse; affinityCookie?: string; at: number }
+>();
+
+export async function fetchVenues(): Promise<Venue[]> {
+  if (cachedVenues && Date.now() - cachedVenues.at < 5 * 60_000) {
+    return cachedVenues.data;
+  }
+  try {
+    const { data } = await fetchJson<unknown>(`${API_BASE}/catalog/api/venues`);
+    const list = unwrapArray<Venue>(data)
+      .filter((v) => v && v.isActive !== false)
+      .sort((a, b) => (a.name?.en ?? '').localeCompare(b.name?.en ?? ''));
+    if (list.length > 0) cachedVenues = { data: list, at: Date.now() };
+    return list;
+  } catch (err) {
+    if (cachedVenues) return cachedVenues.data;
+    throw err;
   }
 }
 
-export async function fetchVenues(): Promise<Venue[]> {
-  const { data } = await fetchJson<unknown>(`${API_BASE}/catalog/api/venues`);
-  return unwrapArray<Venue>(data)
-    .filter((v) => v && v.isActive !== false)
-    .sort((a, b) => (a.name?.en ?? '').localeCompare(b.name?.en ?? ''));
-}
-
 export async function fetchHalls(): Promise<Hall[]> {
-  const { data } = await fetchJson<unknown>(`${API_BASE}/catalog/api/halls`);
-  return unwrapArray<Hall>(data).sort((a, b) =>
-    (a.name?.en ?? '').localeCompare(b.name?.en ?? '', undefined, { numeric: true })
-  );
+  if (cachedHalls && Date.now() - cachedHalls.at < 5 * 60_000) {
+    return cachedHalls.data;
+  }
+  try {
+    const { data } = await fetchJson<unknown>(`${API_BASE}/catalog/api/halls`);
+    const list = unwrapArray<Hall>(data).sort((a, b) =>
+      (a.name?.en ?? '').localeCompare(b.name?.en ?? '', undefined, { numeric: true })
+    );
+    if (list.length > 0) cachedHalls = { data: list, at: Date.now() };
+    return list;
+  } catch (err) {
+    if (cachedHalls) return cachedHalls.data;
+    throw err;
+  }
 }
 
 export async function fetchActiveMovies(): Promise<Movie[]> {
@@ -143,12 +198,17 @@ export async function fetchActiveMovies(): Promise<Movie[]> {
   for (const m of [...unwrapArray<Movie>(upcomingRes), ...unwrapArray<Movie>(activeRes)]) {
     if (m?.id) byId.set(m.id, m);
   }
-  return Array.from(byId.values()).sort((a, b) => {
+  const result = Array.from(byId.values()).sort((a, b) => {
     const aUp = Boolean(a.isUpcoming && !a.isNowShowing);
     const bUp = Boolean(b.isUpcoming && !b.isNowShowing);
     if (aUp !== bUp) return aUp ? 1 : -1;
     return (a.title?.en ?? '').localeCompare(b.title?.en ?? '');
   });
+  if (result.length > 0) {
+    cachedMovies = { data: result, at: Date.now() };
+    return result;
+  }
+  return cachedMovies?.data ?? [];
 }
 
 export async function fetchShows(params?: { movieId?: string; venueId?: string }): Promise<Showtime[]> {
@@ -160,8 +220,17 @@ export async function fetchShows(params?: { movieId?: string; venueId?: string }
     search.set('venueId', params.venueId);
   }
   const qs = search.toString();
-  const { data } = await fetchJson<unknown>(`${API_BASE}/inventory/api/shows${qs ? `?${qs}` : ''}`);
-  return unwrapArray<Showtime>(data);
+  try {
+    const { data } = await fetchJson<unknown>(`${API_BASE}/inventory/api/shows${qs ? `?${qs}` : ''}`);
+    const list = unwrapArray<Showtime>(data);
+    if (!qs && list.length > 0) {
+      cachedShows = { data: list, at: Date.now() };
+    }
+    return list;
+  } catch (err) {
+    if (!qs && cachedShows) return cachedShows.data;
+    throw err;
+  }
 }
 
 export async function fetchShowAvailability(
@@ -170,10 +239,43 @@ export async function fetchShowAvailability(
   if (!isValidUuid(showId)) {
     throw new CineplexApiError('Invalid showId UUID', 400);
   }
-  const { data, affinityCookie } = await fetchJson<AvailabilityResponse>(
-    `${API_BASE}/inventory/api/shows/${showId}/availability`
-  );
-  return { availability: data, affinityCookie };
+  try {
+    const { data, affinityCookie } = await fetchJson<AvailabilityResponse>(
+      `${API_BASE}/inventory/api/shows/${showId}/availability`
+    );
+    cachedAvailability.set(showId, { availability: data, affinityCookie, at: Date.now() });
+    return { availability: data, affinityCookie };
+  } catch (err) {
+    const cached = cachedAvailability.get(showId);
+    if (cached && Date.now() - cached.at < 2 * 60_000) {
+      return { availability: cached.availability, affinityCookie: cached.affinityCookie };
+    }
+    throw err;
+  }
+}
+
+export async function fetchSeatMap(seatMapId: string): Promise<HallSeatMap> {
+  if (!isValidUuid(seatMapId)) {
+    throw new CineplexApiError('Invalid seatMapId UUID', 400);
+  }
+  const { data } = await fetchJson<{
+    id?: string;
+    hallId?: string;
+    name?: string;
+    sections?: Array<{ name?: string; category?: string; price?: number }>;
+    orientation?: { reverseRowOrder?: boolean; reverseColumnOrder?: boolean };
+  }>(`${API_BASE}/inventory/api/seat-maps/${seatMapId}`);
+  return {
+    id: data.id ?? seatMapId,
+    hallId: data.hallId,
+    name: data.name,
+    sections: (data.sections ?? []).map((s) => ({
+      name: s.name ?? s.category ?? 'Standard',
+      category: s.category ?? (s.name ?? 'standard').toLowerCase(),
+      price: s.price,
+    })),
+    orientation: data.orientation,
+  };
 }
 
 export async function verifyAndExchangeSession(params: {
@@ -596,4 +698,72 @@ export async function fetchBanglaQrPayload(params: {
     await new Promise((r) => setTimeout(r, Math.min(3000, data.pollAfterMs ?? 1500)));
   }
   return {};
+}
+
+export async function fetchPaymentStatus(params: {
+  channel: 'banglaqr' | 'sslcommerz';
+  txnId: string;
+  accessToken: string;
+}): Promise<{ status?: string; amountPaisa?: number; payByUtc?: string }> {
+  const endpoint =
+    params.channel === 'banglaqr'
+      ? `${API_BASE}/ticketing/api/payments/banglaqr/${encodeURIComponent(params.txnId)}`
+      : `${API_BASE}/ticketing/api/payments/intent/${encodeURIComponent(params.txnId)}`;
+  const { data } = await fetchJson<{
+    status?: string;
+    paymentStatus?: string;
+    amountPaisa?: number;
+    payByUtc?: string;
+  }>(endpoint, {
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+    },
+  });
+  return {
+    status: data.status ?? data.paymentStatus,
+    amountPaisa: data.amountPaisa,
+    payByUtc: data.payByUtc,
+  };
+}
+
+export async function switchBanglaQrToCard(params: {
+  txnId: string;
+  lockTicketId: string;
+  accessToken: string;
+  kcSessionCookie: string;
+  showId: string;
+  seatIds: string[];
+  phone: string;
+  shownTotalPaisa: number;
+}): Promise<{ ok: boolean; txnId?: string; checkoutUrl?: string; error?: string }> {
+  const qs = new URLSearchParams({ keepHold: 'true', lockTicketId: params.lockTicketId });
+  const switchRes = await fetch(
+    `${API_BASE}/ticketing/api/payments/banglaqr/${encodeURIComponent(params.txnId)}/switch?${qs.toString()}`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.accessToken}`,
+        Accept: 'application/json',
+        Origin: SITE_BASE,
+        Referer: `${SITE_BASE}/`,
+      },
+    }
+  );
+  if (!switchRes.ok) {
+    const errText = await switchRes.text().catch(() => '');
+    return {
+      ok: false,
+      error: `Switch QR→Card failed (${switchRes.status}): ${errText.slice(0, 120)}`,
+    };
+  }
+
+  return initiateCheckoutPayment({
+    kcSessionCookie: params.kcSessionCookie,
+    showId: params.showId,
+    seatIds: params.seatIds,
+    lockTicketId: params.lockTicketId,
+    psp: 'sslcommerz',
+    phone: params.phone,
+    shownTotalPaisa: params.shownTotalPaisa,
+  });
 }

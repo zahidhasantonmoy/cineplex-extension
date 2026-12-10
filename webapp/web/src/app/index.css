@@ -1,6 +1,84 @@
 @import "tailwindcss";
 
+@keyframes stepFadeSlide {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cardPop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toastSlideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes livePulseRing {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 6px rgba(251, 191, 36, 0);
+  }
+}
+
+@layer utilities {
+  .animate-step-in {
+    animation: stepFadeSlide 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .animate-card-in {
+    animation: cardPop 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .animate-toast-in {
+    animation: toastSlideDown 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .animate-live-ring {
+    animation: livePulseRing 2s ease-in-out infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-step-in,
+  .animate-card-in,
+  .animate-toast-in,
+  .animate-live-ring {
+    animation: none !important;
+  }
+}
+
 @layer base {
+  body {
+    background-color: #09090b;
+    color: #f4f4f5;
+    background-image: radial-gradient(
+      ellipse 80% 45% at 50% -10%,
+      rgba(245, 158, 11, 0.08),
+      transparent 70%
+    );
+    background-attachment: fixed;
+  }
+
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;

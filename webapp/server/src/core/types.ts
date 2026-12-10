@@ -21,8 +21,11 @@ export interface Hall {
   id: string;
   venueId: string;
   name: LocalizedText;
+  tier?: string;
   hallType?: string;
+  capacity?: number;
   totalSeats?: number;
+  seatMapId?: string;
 }
 
 export interface Movie {
@@ -65,9 +68,42 @@ export interface Seat {
   seatId: string;
   row: string;
   column: number;
+  label?: string;
   category: string;
   status: 'Available' | 'Booked' | 'Locked' | string;
   onlineLocked: boolean;
+  width?: number;
+  wheelchair?: boolean;
+}
+
+export interface SeatMapOrientation {
+  reverseRowOrder?: boolean;
+  reverseColumnOrder?: boolean;
+}
+
+export interface SeatMapAisleLayout {
+  aislesAreAuthoritative?: boolean;
+  aisleAfterRows?: string[];
+  aisleAfterColumns?: number[];
+}
+
+export interface SeatSectionBand {
+  name: string;
+  rows: string[];
+}
+
+export interface HallSeatMapSection {
+  name: string;
+  category: string;
+  price?: number;
+}
+
+export interface HallSeatMap {
+  id: string;
+  hallId?: string;
+  name?: string;
+  sections: HallSeatMapSection[];
+  orientation?: SeatMapOrientation;
 }
 
 export interface AvailabilityResponse {
@@ -77,6 +113,24 @@ export interface AvailabilityResponse {
   lockedSeats: number;
   bookedSeats: number;
   seats: Seat[];
+  orientation?: SeatMapOrientation;
+  aisleLayout?: SeatMapAisleLayout;
+  sectionBands?: SeatSectionBand[];
+  coupleSeats?: Array<[string, string]> | null;
+}
+
+export interface ReadinessItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface ReadinessReport {
+  ok: boolean;
+  apiLatencyMs?: number;
+  checkedAt: string;
+  items: ReadinessItem[];
 }
 
 export type SeatZone = 'middle' | 'back' | 'front' | 'any';
@@ -189,6 +243,8 @@ export interface AppSettings {
   telegramChatId: string;
   telegramConfigured: boolean;
   telegramFromEnv: boolean;
+  appPublicUrl?: string;
+  appPublicUrlIsHttps?: boolean;
   auth: AuthSessionState;
   defaults: DefaultBookingPreferences;
 }

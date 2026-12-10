@@ -1,0 +1,228 @@
+import { randomUUID } from 'node:crypto';
+import type { BookingTask } from '../core/types.js';
+import type { AppDatabase } from '../db.js';
+import { cancelPaymentIntent, releaseSeats, verifyAndExchangeSession } from './cineplexClient.js';
+import type { EventsHub } from './eventsHub.js';
+import { sendTelegramMessage } from './telegram.js';
+
+interface TelegramUpdate {
+  update_id: number;
+  message?: {
+    chat?: { id?: number | string };
+    text?: string;
+  };
+}
+
+/**
+ * Lightweight two-way Telegram bot controller using getUpdates long-polling.
+ * Strictly authorized to TELEGRAM_CHAT_ID only.
+ * Commands: /status, /release <shortId>, /pause <shortId>, /resume <shortId>, /help
+ */
+export class TelegramBotController {
+  private running = false;
+  private offset = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private readonly db: AppDatabase,
+    private readonly events: EventsHub,
+    private readonly appPublicUrl: string
+  ) {}
+
+  start(): void {
+    const s = this.db.getSettings();
+    if (!s.telegramBotToken.trim() || !s.telegramChatId.trim()) return;
+    if (this.running) return;
+    this.running = true;
+    this.scheduleNext(1500);
+  }
+
+  stop(): void {
+    this.running = false;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private scheduleNext(delayMs: number): void {
+    if (!this.running) return;
+    this.timer = setTimeout(() => {
+      void this.pollOnce();
+    }, delayMs);
+  }
+
+  private async pollOnce(): Promise<void> {
+    if (!this.running) return;
+    const s = this.db.getSettings();
+    const token = s.telegramBotToken.trim();
+    const allowedChatId = s.telegramChatId.trim();
+    if (!token || !allowedChatId) {
+      this.scheduleNext(15_000);
+      return;
+    }
+
+    try {
+      const qs = new URLSearchParams({
+        timeout: '10',
+        allowed_updates: JSON.stringify(['message']),
+      });
+      if (this.offset > 0) qs.set('offset', String(this.offset));
+
+      const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?${qs.toString()}`);
+      if (!res.ok) {
+        this.scheduleNext(10_000);
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        result?: TelegramUpdate[];
+      };
+
+      if (data.ok && Array.isArray(data.result)) {
+        for (const upd of data.result) {
+          this.offset = Math.max(this.offset, upd.update_id + 1);
+          const chatId = String(upd.message?.chat?.id ?? '');
+          const text = (upd.message?.text ?? '').trim();
+          if (chatId !== allowedChatId || !text.startsWith('/')) continue;
+          await this.handleCommand(token, allowedChatId, text);
+        }
+      }
+      this.scheduleNext(1500);
+    } catch {
+      this.scheduleNext(8_000);
+    }
+  }
+
+  private findTaskByPrefix(prefix: string): BookingTask | undefined {
+    const p = prefix.trim().toLowerCase();
+    if (!p) return undefined;
+    return this.db
+      .listTasks()
+      .find((t) => t.id.toLowerCase().startsWith(p) || t.label.toLowerCase().includes(p));
+  }
+
+  private async handleCommand(token: string, chatId: string, rawText: string): Promise<void> {
+    const [cmdRaw, ...rest] = rawText.split(/\s+/);
+    const cmd = cmdRaw.toLowerCase().split('@')[0];
+    const arg = rest.join(' ').trim();
+
+    if (cmd === '/help' || cmd === '/start') {
+      await sendTelegramMessage(
+        token,
+        chatId,
+        `🤖 <b>Star Cineplex Auto-Booker Bot</b>\n` +
+          `• <code>/status</code> — Active holds, scheduled drops &amp; session\n` +
+          `• <code>/release &lt;id&gt;</code> — Release seat hold\n` +
+          `• <code>/pause &lt;id&gt;</code> — Pause scheduled/running task\n` +
+          `• <code>/resume &lt;id&gt;</code> — Resume paused task\n` +
+          `• Dashboard: ${this.appPublicUrl}`
+      );
+      return;
+    }
+
+    if (cmd === '/status') {
+      const s = this.db.getSettings();
+      const tasks = this.db.listTasks();
+      const held = tasks.filter((t) => t.status === 'held');
+      const sched = tasks.filter((t) => t.status === 'scheduled' || t.status === 'running');
+      const lines = [
+        `📊 <b>Auto-Booker Status</b>`,
+        `• Auth: ${s.authState.authenticated ? `✅ ${s.authState.user?.email ?? 'Active'}` : '⚠️ Expired / Needed'}`,
+        `• Active Holds: <b>${held.length}</b>`,
+        ...held.map(
+          (t) =>
+            `  🎟️ <code>${t.id.slice(0, 8)}</code> ${t.label} (${t.handoff?.seatIds?.join(', ') ?? ''})`
+        ),
+        `• Scheduled / Running: <b>${sched.length}</b>`,
+        ...sched
+          .slice(0, 5)
+          .map(
+            (t) =>
+              `  ⏰ <code>${t.id.slice(0, 8)}</code> ${t.label} [${t.status}]`
+          ),
+      ];
+      await sendTelegramMessage(token, chatId, lines.join('\n'));
+      return;
+    }
+
+    if (cmd === '/release') {
+      const task = arg
+        ? this.findTaskByPrefix(arg)
+        : this.db.listTasks().find((t) => t.status === 'held');
+      if (!task) {
+        await sendTelegramMessage(token, chatId, '❌ No matching held task found. Use <code>/status</code>.');
+        return;
+      }
+      const h = task.handoff;
+      if (h?.showId && h?.ticketId && h?.seatIds?.length) {
+        const s = this.db.getSettings();
+        const session = await verifyAndExchangeSession({
+          kcSessionCookie: s.kcSessionCookie,
+          manualAccessToken: s.manualAccessToken,
+        });
+        if (session.accessToken) {
+          if (h.txnId) {
+            await cancelPaymentIntent({
+              txnId: h.txnId,
+              ticketId: h.ticketId,
+              accessToken: session.accessToken,
+            });
+          }
+          await releaseSeats({
+            showId: h.showId,
+            ticketId: h.ticketId,
+            seatIds: h.seatIds,
+            accessToken: session.accessToken,
+          }).catch(() => null);
+        }
+      }
+      const updated: BookingTask = {
+        ...task,
+        status: 'cancelled',
+        statusReason: 'Hold released via Telegram bot',
+        handoff: undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      this.db.saveTask(updated);
+      this.events.broadcast('task_updated', updated);
+      const entry = this.db.addAuditLog({
+        id: randomUUID(),
+        taskId: task.id,
+        level: 'info',
+        action: 'TG_HOLD_RELEASED',
+        message: `Released hold for "${task.label}" via Telegram.`,
+        createdAt: new Date().toISOString(),
+      });
+      this.events.broadcast('audit_log', entry);
+      await sendTelegramMessage(token, chatId, `✅ Released hold for <b>${task.label}</b>.`);
+      return;
+    }
+
+    if (cmd === '/pause' || cmd === '/resume') {
+      const task = this.findTaskByPrefix(arg);
+      if (!task) {
+        await sendTelegramMessage(
+          token,
+          chatId,
+          `❌ Task not found. Pass an ID prefix from <code>/status</code> (e.g. <code>${cmd} ab12cd34</code>).`
+        );
+        return;
+      }
+      const nextStatus = cmd === '/pause' ? 'paused' : 'scheduled';
+      const updated: BookingTask = {
+        ...task,
+        status: nextStatus,
+        statusReason: nextStatus === 'paused' ? 'Paused via Telegram' : 'Resumed via Telegram',
+        updatedAt: new Date().toISOString(),
+      };
+      this.db.saveTask(updated);
+      this.events.broadcast('task_updated', updated);
+      await sendTelegramMessage(
+        token,
+        chatId,
+        `${nextStatus === 'paused' ? '⏸️ Paused' : '▶️ Resumed'} <b>${task.label}</b> (<code>${task.id.slice(0, 8)}</code>).`
+      );
+    }
+  }
+}

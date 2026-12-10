@@ -9,6 +9,8 @@ import { matchesTimeWindow } from '../core/timeUtils.js';
 import type { Seat, Showtime } from '../core/types.js';
 import { AppDatabase } from '../db.js';
 import { signAppSessionToken, verifyAppLogin, verifyAppSessionToken } from '../services/appAuth.js';
+import { EventsHub } from '../services/eventsHub.js';
+import { TaskScheduler } from '../services/scheduler.js';
 
 describe('VPS server core logic', () => {
   it('matches custom time range including overnight wraparound', () => {
@@ -141,5 +143,54 @@ describe('VPS server core logic', () => {
     assert.equal(verified.valid, true);
     assert.equal(verified.username, 'testadmin');
     assert.equal(verifyAppSessionToken(`${token}tampered`).valid, false);
+  });
+
+  it('does NOT run scheduled tasks immediately when scheduledAt is in the future or missing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cineplex-sched-'));
+    try {
+      const db = new AppDatabase(dir);
+      const events = new EventsHub();
+      const scheduler = new TaskScheduler(db, events, 60_000, 'http://localhost:4100');
+
+      const futureIso = new Date(Date.now() + 60 * 60_000).toISOString();
+      const base = {
+        venueId: 'v1',
+        backupVenueIds: [],
+        movieId: 'm1',
+        titleKeyword: '',
+        date: '2026-12-18',
+        dateMode: 'exact' as const,
+        timeWindow: 'any' as const,
+        timeRangeStart: '14:00',
+        timeRangeEnd: '21:00',
+        preferredFormat: 'any' as const,
+        hallFilter: '',
+        category: 'any',
+        seatCount: 2,
+        zone: 'middle' as const,
+        allowNonContiguous: false,
+        fallbackToAnyCategory: true,
+        cascadeFallback: true,
+        maxTotalPaisa: 0,
+        phone: '',
+        paymentMethod: 'sslcommerz-banglaqr' as const,
+        preNotifySent: false,
+        status: 'scheduled' as const,
+        statusReason: 'Scheduled',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      db.saveTask({ ...base, id: 'future-task', label: 'Future Task', scheduledAt: futureIso });
+      db.saveTask({ ...base, id: 'empty-task', label: 'Empty Time Task', scheduledAt: '' });
+
+      await scheduler.tick();
+
+      assert.equal(db.getTask('future-task')?.status, 'scheduled');
+      assert.equal(db.getTask('empty-task')?.status, 'paused');
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

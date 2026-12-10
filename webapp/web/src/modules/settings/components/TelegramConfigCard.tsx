@@ -50,6 +50,28 @@ export function TelegramConfigCard({ settings, testing, onTest }: TelegramConfig
         </div>
       </div>
 
+      <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2.5 text-[11px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-mono text-[10px] text-zinc-400 uppercase">APP_PUBLIC_URL</span>
+          <span
+            className={`rounded-full px-2 py-0.5 font-mono text-[9px] font-bold uppercase ${
+              settings?.appPublicUrlIsHttps
+                ? 'bg-emerald-500/20 text-emerald-300'
+                : 'bg-amber-500/15 text-amber-300'
+            }`}
+          >
+            {settings?.appPublicUrlIsHttps ? 'HTTPS Inline Buttons ON' : 'Localhost (Text Links)'}
+          </span>
+        </div>
+        <p className="font-mono text-xs text-zinc-200">
+          {settings?.appPublicUrl || 'http://localhost:4100'}
+        </p>
+        <p className="text-[10px] text-zinc-400">
+          Two-way Telegram bot commands active: <code>/status</code>, <code>/release</code>,{' '}
+          <code>/pause &lt;id&gt;</code>, <code>/resume &lt;id&gt;</code>, <code>/help</code>.
+        </p>
+      </div>
+
       <button
         type="button"
         disabled={testing}

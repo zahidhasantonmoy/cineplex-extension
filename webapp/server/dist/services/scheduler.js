@@ -4,7 +4,7 @@ import { selectOptimalSeats } from '../core/seatSelector.js';
 import { findBestShowtimeCascade, resolveKeywordMovieIds } from '../core/showMatcher.js';
 import { formatShowTime12h } from '../core/timeUtils.js';
 import { formatBdt } from '../core/validators.js';
-import { CineplexApiError, extendLock, fetchActiveMovies, fetchBanglaQrPayload, fetchShowAvailability, fetchShows, fetchVenues, initiateCheckoutPayment, lockSeats, verifyAndExchangeSession, } from './cineplexClient.js';
+import { CineplexApiError, extendLock, fetchActiveMovies, fetchBanglaQrPayload, fetchPaymentStatus, fetchShowAvailability, fetchShows, fetchVenues, initiateCheckoutPayment, lockSeats, verifyAndExchangeSession, } from './cineplexClient.js';
 import { sendTelegramMessage, sendTelegramQrPhoto } from './telegram.js';
 function describeTimePreference(task) {
     if (task.timeWindow === 'custom') {
@@ -18,13 +18,21 @@ export class TaskScheduler {
     db;
     events;
     intervalMs;
+    appPublicUrl;
     timer = null;
     isTicking = false;
     activeTaskIds = new Set();
-    constructor(db, events, intervalMs = 5_000) {
+    lastPaymentPollByTask = new Map();
+    lastSessionKeepAliveMs = 0;
+    sessionExpiredAlertSent = false;
+    constructor(db, events, intervalMs = 5_000, appPublicUrl = (process.env.APP_PUBLIC_URL?.trim() || 'http://localhost:4100').replace(/\/+$/, '')) {
         this.db = db;
         this.events = events;
         this.intervalMs = intervalMs;
+        this.appPublicUrl = appPublicUrl;
+    }
+    getTaskPageUrl(taskId) {
+        return `${this.appPublicUrl}/tasks/${taskId}`;
     }
     start() {
         if (this.timer)
@@ -96,33 +104,149 @@ export class TaskScheduler {
             for (const task of tasks) {
                 if (task.status !== 'scheduled' && task.status !== 'running')
                     continue;
-                const scheduledMs = task.scheduledAt ? Date.parse(task.scheduledAt) : nowMs;
-                const targetMs = Number.isNaN(scheduledMs) ? nowMs : scheduledMs;
-                // 1. T-5 minutes pre-notification
-                if (task.status === 'scheduled' &&
-                    !task.preNotifySent &&
-                    nowMs >= targetMs - 5 * 60_000 &&
-                    nowMs < targetMs + 60_000) {
-                    const marked = this.updateTask(task, { preNotifySent: true });
-                    await this.sendPreStartAlert(marked);
-                }
-                // 2. Execute when scheduled time arrives
-                if (nowMs >= targetMs && !this.activeTaskIds.has(task.id)) {
-                    const activeTask = task.status === 'scheduled'
-                        ? this.updateTask(task, {
+                if (task.status === 'scheduled') {
+                    const parsedMs = task.scheduledAt ? Date.parse(task.scheduledAt) : Number.NaN;
+                    if (!task.scheduledAt || Number.isNaN(parsedMs)) {
+                        this.updateTask(task, {
+                            status: 'paused',
+                            statusReason: 'Paused: scheduled start time was missing or invalid.',
+                        });
+                        continue;
+                    }
+                    // 1. T-5 minutes pre-notification
+                    if (!task.preNotifySent &&
+                        nowMs >= parsedMs - 5 * 60_000 &&
+                        nowMs < parsedMs + 60_000) {
+                        const marked = this.updateTask(task, { preNotifySent: true });
+                        await this.sendPreStartAlert(marked);
+                    }
+                    // 2. Wait strictly until scheduled time arrives
+                    if (nowMs < parsedMs) {
+                        continue;
+                    }
+                    if (!this.activeTaskIds.has(task.id)) {
+                        const activeTask = this.updateTask(task, {
                             status: 'running',
                             statusReason: 'Scheduled time reached — scanning showtimes...',
-                        })
-                        : task;
-                    await this.executeBookingTask(activeTask);
+                        });
+                        await this.executeBookingTask(activeTask);
+                    }
+                    continue;
+                }
+                // Running tasks keep polling until seats are locked
+                if (!this.activeTaskIds.has(task.id)) {
+                    await this.executeBookingTask(task);
                 }
             }
+            // 3. Auto Payment Confirmation for Held tasks (every 10s per held task)
+            await this.pollHeldTaskPayments(tasks, nowMs);
+            // 4. Background Session Keep-Alive (every 6 hours)
+            await this.checkSessionKeepAlive(nowMs);
         }
         catch (err) {
             this.log('error', 'SCHEDULER_ERROR', err instanceof Error ? err.message : 'Unexpected scheduler error');
         }
         finally {
             this.isTicking = false;
+        }
+    }
+    async pollHeldTaskPayments(tasks, nowMs) {
+        const heldTasks = tasks.filter((t) => t.status === 'held' && t.handoff);
+        if (heldTasks.length === 0)
+            return;
+        const settings = this.db.getSettings();
+        let accessToken;
+        for (const task of heldTasks) {
+            const h = task.handoff;
+            const lastPoll = this.lastPaymentPollByTask.get(task.id) ?? 0;
+            if (nowMs - lastPoll < 10_000)
+                continue;
+            this.lastPaymentPollByTask.set(task.id, nowMs);
+            // Auto-expire locally if hold deadline passed by > 30s
+            if (h.expiresAt && Date.parse(h.expiresAt) + 30_000 < nowMs) {
+                this.updateTask(task, {
+                    status: 'cancelled',
+                    statusReason: 'Seat hold expired before payment completed.',
+                    handoff: { ...h, status: 'Expired' },
+                });
+                this.log('warn', 'HOLD_EXPIRED', `Hold expired for "${task.label}".`, task.id);
+                continue;
+            }
+            if (!h.txnId)
+                continue;
+            if (!accessToken) {
+                const session = await verifyAndExchangeSession({
+                    kcSessionCookie: settings.kcSessionCookie,
+                    manualAccessToken: settings.manualAccessToken,
+                }).catch(() => ({ accessToken: undefined }));
+                accessToken = session.accessToken;
+            }
+            if (!accessToken)
+                continue;
+            const statusRes = await fetchPaymentStatus({
+                channel: h.channel,
+                txnId: h.txnId,
+                accessToken,
+            }).catch(() => null);
+            const nextStatus = (statusRes?.status ?? '').trim();
+            if (!nextStatus)
+                continue;
+            const norm = nextStatus.toLowerCase();
+            if (norm === 'settled' || norm === 'paid' || norm === 'succeeded' || norm === 'completed') {
+                const updatedHandoff = { ...h, status: 'Settled' };
+                this.updateTask(task, {
+                    status: 'completed',
+                    statusReason: `Payment confirmed (${nextStatus})!`,
+                    handoff: updatedHandoff,
+                });
+                this.log('success', 'PAYMENT_SETTLED', `Payment settled for "${task.label}" (${h.seatIds?.join(', ') ?? ''}).`, task.id);
+                const taskUrl = this.getTaskPageUrl(task.id);
+                await sendTelegramMessage(settings.telegramBotToken, settings.telegramChatId, `🎉 <b>Ticket Confirmed &amp; Paid!</b>\n` +
+                    `• Task: <b>${task.label}</b>\n` +
+                    `• Seats: <b>${h.seatIds?.join(', ') ?? 'Confirmed'}</b>\n` +
+                    `• Total: <b>${h.amountPaisa ? formatBdt(h.amountPaisa) : 'Paid'}</b>\n` +
+                    `• Task Page: ${taskUrl}`, [{ label: 'Open Task Page', url: taskUrl }]);
+            }
+            else if (norm === 'failed' || norm === 'expired' || norm === 'cancelled') {
+                this.updateTask(task, {
+                    status: 'cancelled',
+                    statusReason: `Payment ${nextStatus}.`,
+                    handoff: { ...h, status: nextStatus },
+                });
+                this.log('warn', 'PAYMENT_FAILED', `Payment ${nextStatus} for "${task.label}".`, task.id);
+            }
+        }
+    }
+    async checkSessionKeepAlive(nowMs) {
+        const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+        if (this.lastSessionKeepAliveMs === 0) {
+            this.lastSessionKeepAliveMs = nowMs;
+            return;
+        }
+        if (nowMs - this.lastSessionKeepAliveMs < SIX_HOURS_MS)
+            return;
+        this.lastSessionKeepAliveMs = nowMs;
+        const settings = this.db.getSettings();
+        if (!settings.kcSessionCookie.trim() && !settings.manualAccessToken.trim())
+            return;
+        const session = await verifyAndExchangeSession({
+            kcSessionCookie: settings.kcSessionCookie,
+            manualAccessToken: settings.manualAccessToken,
+        }).catch(() => null);
+        if (!session)
+            return;
+        this.db.updateSettings({ authState: session.authState });
+        this.events.broadcast('auth_updated', session.authState);
+        if (session.authState.authenticated) {
+            this.sessionExpiredAlertSent = false;
+            this.log('info', 'SESSION_KEEPALIVE', `Background session check OK (${session.authState.user?.email ?? session.authState.mode}).`);
+        }
+        else if (!this.sessionExpiredAlertSent) {
+            this.sessionExpiredAlertSent = true;
+            this.log('warn', 'SESSION_EXPIRED', `Background session check failed: ${session.authState.error ?? 'expired'}.`);
+            await sendTelegramMessage(settings.telegramBotToken, settings.telegramChatId, `🔐 <b>Early Warning: Star Cineplex Session Expired</b>\n` +
+                `Your saved cookie expired during background keep-alive.\n` +
+                `Refresh it in Settings before your next scheduled movie drop: ${this.appPublicUrl}/settings`);
         }
     }
     async sendPreStartAlert(task) {
@@ -136,12 +260,17 @@ export class TaskScheduler {
         const authLine = session.authState.authenticated
             ? `✅ Session valid (${session.authState.user?.email ?? session.authState.mode})`
             : `⚠️ <b>Session expired/missing!</b> Paste a fresh token in the dashboard now.`;
+        const taskPageUrl = this.getTaskPageUrl(task.id);
         const msg = `⏰ <b>Task Starting in ~5 Minutes</b>\n` +
             `• Task: <b>${task.label}</b>\n` +
             `• Date: ${task.date || task.dateMode} · Slot: ${describeTimePreference(task)}\n` +
             `• Seats: ${task.seatCount} (${task.zone})\n` +
-            `• Auth: ${authLine}`;
-        const res = await sendTelegramMessage(settings.telegramBotToken, settings.telegramChatId, msg);
+            `• Auth: ${authLine}\n` +
+            `• Task Page: ${taskPageUrl}`;
+        const res = await sendTelegramMessage(settings.telegramBotToken, settings.telegramChatId, msg, [
+            { label: 'Open Task Page', url: taskPageUrl },
+            { label: 'Star Cineplex Live', url: 'https://starcineplex.com/showtimes' },
+        ]);
         if (res.ok) {
             this.log('info', 'T5_NOTIFY', `Sent T-5m Telegram alert for "${task.label}".`, task.id);
         }
@@ -361,25 +490,35 @@ export class TaskScheduler {
                 handoff,
             });
             this.events.broadcast('handoff_ready', { taskId: completedTask.id, handoff });
+            const taskPageUrl = this.getTaskPageUrl(completedTask.id);
+            const liveSiteUrl = `https://starcineplex.com/shows/${match.show.id}/seats`;
             const caption = `🎟️ <b>Seats Locked & Ready to Pay!</b>\n` +
                 `• Movie: <b>${movieTitle}</b>\n` +
                 `• Venue: ${venueName}\n` +
                 `• Show: ${match.show.date} · ${formatShowTime12h(match.show.time)} (${match.show.format})\n` +
                 `• Seats: <b>${lockedSeats.join(', ')}</b>\n` +
-                `• Total: <b>${formatBdt(handoff.amountPaisa ?? totalPaisa)}</b>`;
+                `• Total: <b>${formatBdt(handoff.amountPaisa ?? totalPaisa)}</b>\n` +
+                `• Payment Link: ${handoff.url}\n` +
+                `• Live Site: ${liveSiteUrl}\n` +
+                `• Task Page: ${taskPageUrl}`;
+            const telegramButtons = [
+                { label: 'Pay Now (Open Payment)', url: handoff.url },
+                { label: 'Open Star Cineplex Live', url: liveSiteUrl },
+                { label: 'Open Task Page', url: taskPageUrl },
+            ];
             if (handoff.qrPayload) {
-                const tgRes = await sendTelegramQrPhoto(settings.telegramBotToken, settings.telegramChatId, handoff.qrPayload, caption, handoff.url);
+                const tgRes = await sendTelegramQrPhoto(settings.telegramBotToken, settings.telegramChatId, handoff.qrPayload, caption, telegramButtons);
                 if (tgRes.ok) {
-                    this.log('success', 'TELEGRAM_QR_SENT', `Sent Bangla QR image to Telegram.`, task.id);
+                    this.log('success', 'TELEGRAM_QR_SENT', `Sent Bangla QR image + live links to Telegram.`, task.id);
                 }
                 else {
                     this.log('warn', 'TELEGRAM_SEND_FAIL', `Telegram QR send failed: ${tgRes.error}`, task.id);
                 }
             }
             else {
-                const tgRes = await sendTelegramMessage(settings.telegramBotToken, settings.telegramChatId, `${caption}\n• Payment Link: ${handoff.url}`, { label: 'Pay Now (Open Link)', url: handoff.url });
+                const tgRes = await sendTelegramMessage(settings.telegramBotToken, settings.telegramChatId, caption, telegramButtons);
                 if (tgRes.ok) {
-                    this.log('success', 'TELEGRAM_LINK_SENT', `Sent payment link to Telegram.`, task.id);
+                    this.log('success', 'TELEGRAM_LINK_SENT', `Sent payment link + live links to Telegram.`, task.id);
                 }
                 else {
                     this.log('warn', 'TELEGRAM_SEND_FAIL', `Telegram link send failed: ${tgRes.error}`, task.id);

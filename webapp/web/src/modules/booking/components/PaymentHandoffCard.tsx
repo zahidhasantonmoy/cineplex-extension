@@ -7,6 +7,8 @@ import { formatBdt, formatShowTime12h } from '@/shared/utils/formatters';
 interface PaymentHandoffCardProps {
   handoff: PaymentHandoff;
   releasing?: boolean;
+  switchingToCard?: boolean;
+  onSwitchToCard?: (taskId: string) => Promise<unknown>;
   onReleaseHold?: (taskId: string) => Promise<unknown>;
   onDismiss: () => void;
 }
@@ -14,6 +16,8 @@ interface PaymentHandoffCardProps {
 export function PaymentHandoffCard({
   handoff,
   releasing = false,
+  switchingToCard = false,
+  onSwitchToCard,
   onReleaseHold,
   onDismiss,
 }: PaymentHandoffCardProps) {
@@ -117,6 +121,23 @@ export function PaymentHandoffCard({
           Open Payment
         </a>
       </div>
+
+      {onSwitchToCard &&
+        handoff.channel === 'banglaqr' &&
+        handoff.taskId &&
+        handoff.txnId && (
+          <button
+            type="button"
+            disabled={switchingToCard || releasing}
+            onClick={() => void onSwitchToCard(handoff.taskId!)}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/45 bg-amber-500/15 px-3 py-2 text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+          >
+            <CreditCard className="h-3.5 w-3.5" />
+            {switchingToCard
+              ? 'Switching to SSLCommerz (keeping hold)...'
+              : 'Switch QR → SSLCommerz Card Link (Keep Hold)'}
+          </button>
+        )}
 
       {onReleaseHold && handoff.taskId && handoff.ticketId && (
         <button
