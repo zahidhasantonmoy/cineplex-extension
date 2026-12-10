@@ -165,6 +165,9 @@ export interface PaymentHandoff {
   venueName?: string;
   showDate?: string;
   showTime?: string;
+  usedAccount?: 'primary' | 'backup';
+  accountEmail?: string;
+  choiceSlot?: 'primary' | 'secondary';
 }
 
 export interface BookingTask {
@@ -186,6 +189,9 @@ export interface BookingTask {
   seatCount: number;
   zone: SeatZone;
   manualSeatIds?: string[];
+  secondarySeatIds?: string[];
+  useBackupDualFire?: boolean;
+  backupFireDelayMs?: number;
   allowNonContiguous: boolean;
   fallbackToAnyCategory: boolean;
   cascadeFallback: boolean;
@@ -193,11 +199,14 @@ export interface BookingTask {
   phone: string;
   paymentMethod: PaymentMethod;
   scheduledAt: string; // ISO timestamp or empty for immediate
+  preFireLeadMs?: number;
   preNotifySent: boolean;
   status: TaskStatus;
   statusReason: string;
   lastError?: string;
   handoff?: PaymentHandoff;
+  backupHandoff?: PaymentHandoff;
+  backupStatusReason?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -239,6 +248,8 @@ export interface AppErrorEvent {
 export interface AppSettings {
   hasKcSessionCookie: boolean;
   hasManualAccessToken: boolean;
+  hasBackupKcSessionCookie?: boolean;
+  backupAuth?: AuthSessionState;
   telegramBotTokenMasked: string;
   telegramChatId: string;
   telegramConfigured: boolean;

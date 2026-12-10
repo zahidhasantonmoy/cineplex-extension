@@ -18,10 +18,17 @@ import {
   Ticket,
   Trash2,
 } from 'lucide-react';
-import { PaymentHandoffCard } from '@/modules/booking';
+import { DualPaymentDeck } from '@/modules/booking';
 import { ApiClientError, apiFetch } from '@/shared/api-client/client';
 import { ErrorCenter } from '@/shared/components/ErrorCenter';
-import type { AppErrorEvent, AuditLogEntry, BookingTask, TaskStatus } from '@/shared/types';
+import { NotificationCenter } from '@/shared/components/NotificationCenter';
+import type {
+  AppErrorEvent,
+  AppNotificationEvent,
+  AuditLogEntry,
+  BookingTask,
+  TaskStatus,
+} from '@/shared/types';
 import { formatBdt, formatShowTime12h } from '@/shared/utils/formatters';
 
 interface TaskDetailPageProps {
@@ -108,6 +115,7 @@ export function TaskDetailPage({
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errors, setErrors] = useState<AppErrorEvent[]>([]);
+  const [notifications, setNotifications] = useState<AppNotificationEvent[]>([]);
   const [copiedLink, setCopiedLink] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -182,6 +190,19 @@ export function TaskDetailPage({
         const entry = JSON.parse((ev as MessageEvent).data) as AuditLogEntry;
         if (entry.taskId === taskId) {
           setLogs((prev) => [entry, ...prev].slice(0, 100));
+          const note: AppNotificationEvent = {
+            id: entry.id,
+            level: entry.level,
+            action: entry.action,
+            title: entry.action.replace(/_/g, ' '),
+            message: entry.message,
+            taskId: entry.taskId,
+            timestamp: entry.createdAt,
+          };
+          setNotifications((prev) => [note, ...prev.filter((n) => n.id !== note.id)].slice(0, 4));
+          window.setTimeout(() => {
+            setNotifications((prev) => prev.filter((n) => n.id !== note.id));
+          }, 9000);
         }
       } catch {
         // ignore
@@ -229,11 +250,12 @@ export function TaskDetailPage({
     }
   };
 
-  const handleReleaseHold = async (id: string) => {
-    setBusyAction('release');
+  const handleReleaseHold = async (id: string, account?: 'primary' | 'backup') => {
+    setBusyAction(account ? `release-${account}` : 'release');
     try {
       const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${id}/release`, {
         method: 'POST',
+        body: JSON.stringify(account ? { account } : {}),
       });
       setTask(res.task);
     } catch (err) {
@@ -243,15 +265,30 @@ export function TaskDetailPage({
     }
   };
 
-  const handleSwitchToCard = async (id: string) => {
-    setBusyAction('switch');
+  const handleSwitchToCard = async (id: string, account?: 'primary' | 'backup') => {
+    setBusyAction(account ? `switch-${account}` : 'switch');
     try {
       const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${id}/switch-to-card`, {
         method: 'POST',
+        body: JSON.stringify(account ? { account } : {}),
       });
       setTask(res.task);
     } catch (err) {
       pushClientError('switch-to-card', err);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRelockNext = async (id: string) => {
+    setBusyAction('relock');
+    try {
+      const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${id}/relock-next`, {
+        method: 'POST',
+      });
+      setTask(res.task);
+    } catch (err) {
+      pushClientError('relock-next', err);
     } finally {
       setBusyAction(null);
     }
@@ -370,6 +407,12 @@ export function TaskDetailPage({
           </div>
         </div>
       </header>
+
+      <NotificationCenter
+        notifications={notifications}
+        onDismiss={(id) => setNotifications((prev) => prev.filter((n) => n.id !== id))}
+        onClearAll={() => setNotifications([])}
+      />
 
       <ErrorCenter
         errors={errors}
@@ -494,20 +537,53 @@ export function TaskDetailPage({
         </section>
 
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* Full-width Dual Payment Deck when BOTH holds are active */}
+          {task.handoff && task.backupHandoff && (
+            <div className="lg:col-span-12">
+              <DualPaymentDeck
+                primaryHandoff={task.handoff}
+                backupHandoff={task.backupHandoff}
+                backupStatusReason={task.backupStatusReason}
+                releasingAccount={
+                  busyAction === 'release-primary'
+                    ? 'primary'
+                    : busyAction === 'release-backup'
+                      ? 'backup'
+                      : busyAction === 'release'
+                        ? 'all'
+                        : null
+                }
+                switchingAccount={
+                  busyAction === 'switch-primary'
+                    ? 'primary'
+                    : busyAction === 'switch-backup'
+                      ? 'backup'
+                      : null
+                }
+                relocking={busyAction === 'relock'}
+                onSwitchToCard={handleSwitchToCard}
+                onRelockNext={handleRelockNext}
+                onReleaseHold={handleReleaseHold}
+              />
+            </div>
+          )}
+
           {/* Payment Handoff (Left / Top) */}
           <div className="space-y-4 lg:col-span-6">
-            {task.handoff ? (
+            {task.handoff && !task.backupHandoff ? (
               <div className="animate-card-in">
-                <PaymentHandoffCard
-                  handoff={task.handoff}
-                  releasing={busyAction === 'release'}
-                  switchingToCard={busyAction === 'switch'}
+                <DualPaymentDeck
+                  primaryHandoff={task.handoff}
+                  backupStatusReason={task.backupStatusReason}
+                  releasingAccount={busyAction?.startsWith('release') ? 'primary' : null}
+                  switchingAccount={busyAction?.startsWith('switch') ? 'primary' : null}
+                  relocking={busyAction === 'relock'}
                   onSwitchToCard={handleSwitchToCard}
+                  onRelockNext={handleRelockNext}
                   onReleaseHold={handleReleaseHold}
-                  onDismiss={() => {}}
                 />
               </div>
-            ) : (
+            ) : !task.handoff && !task.backupHandoff ? (
               <section className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/50 p-6 text-center">
                 <Film className="mx-auto h-7 w-7 text-zinc-600" />
                 <p className="mt-2 text-xs font-semibold text-zinc-300">
@@ -517,7 +593,7 @@ export function TaskDetailPage({
                   Telegram will also receive the Payment Link, Star Cineplex Live link, and this Task Page link.
                 </p>
               </section>
-            )}
+            ) : null}
 
             {/* Booking Configuration Summary */}
             <section className="space-y-3 rounded-2xl border border-zinc-800/80 bg-zinc-900/75 p-4">

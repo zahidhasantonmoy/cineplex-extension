@@ -32,9 +32,60 @@ export interface SelectSeatsOptions {
   category: string;
   zone: SeatZone;
   manualSeatIds?: string[];
+  secondarySeatIds?: string[];
   fallbackToAnyCategory?: boolean;
   allowNonContiguous?: boolean;
   allowSplitWithConfirm?: boolean;
+}
+
+function getRowOrderFrontToBack(seats: Seat[]): string[] {
+  const seen = new Set<string>();
+  const rows: string[] = [];
+  for (const s of seats) {
+    if (!seen.has(s.row)) {
+      seen.add(s.row);
+      rows.push(s.row);
+    }
+  }
+  return rows;
+}
+
+function findClosestInRow(
+  pool: Seat[],
+  row: string,
+  anchorCol: number,
+  needed: number,
+  preferContiguous: boolean
+): Seat[] | null {
+  const rowSeats = pool.filter((s) => s.row === row).sort((a, b) => a.column - b.column);
+  if (rowSeats.length < needed) return null;
+
+  if (preferContiguous && needed > 1) {
+    let bestSlice: Seat[] | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (let i = 0; i <= rowSeats.length - needed; i++) {
+      const slice = rowSeats.slice(i, i + needed);
+      let ok = true;
+      for (let j = 1; j < slice.length; j++) {
+        if (slice[j].column - slice[j - 1].column !== 1) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      const mid = (slice[0].column + slice[slice.length - 1].column) / 2;
+      const dist = Math.abs(mid - anchorCol);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestSlice = slice;
+      }
+    }
+    if (bestSlice) return bestSlice;
+  }
+
+  return [...rowSeats]
+    .sort((a, b) => Math.abs(a.column - anchorCol) - Math.abs(b.column - anchorCol))
+    .slice(0, needed);
 }
 
 export function selectOptimalSeats(options: SelectSeatsOptions): SeatSelectionResult | null {
@@ -45,26 +96,129 @@ export function selectOptimalSeats(options: SelectSeatsOptions): SeatSelectionRe
     category,
     zone,
     manualSeatIds = [],
+    secondarySeatIds = [],
     fallbackToAnyCategory = true,
     allowNonContiguous = false,
     allowSplitWithConfirm = false,
   } = options;
 
   const available = seats.filter((s) => s.status === 'Available' && !s.onlineLocked);
+  const targetCount = Math.max(count, manualSeatIds.length > count ? manualSeatIds.length : count);
+  const rowOrder = getRowOrderFrontToBack(seats);
 
   if (manualSeatIds.length > 0) {
     const requested = new Set(manualSeatIds.map((id) => id.toUpperCase()));
-    const matched = available.filter((s) => requested.has(s.seatId.toUpperCase()));
-    if (matched.length !== requested.size) {
-      return null;
+    const validManual = available.filter((s) => requested.has(s.seatId.toUpperCase()));
+    const missingIds = manualSeatIds.filter(
+      (id) => !validManual.some((s) => s.seatId.toUpperCase() === id.toUpperCase())
+    );
+
+    // 1. Exact 1st Choice match
+    if (validManual.length >= targetCount && targetCount > 0) {
+      const picked = validManual.slice(0, targetCount);
+      return {
+        seats: picked,
+        seatIds: picked.map((s) => s.seatId),
+        totalPaisa: calculateSeatsTotalPaisa(picked, pricing),
+        strategy: 'manual',
+        reason: `1st Choice locked (${picked.map((s) => s.seatId).join(', ')})`,
+      };
     }
-    return {
-      seats: matched,
-      seatIds: matched.map((s) => s.seatId),
-      totalPaisa: calculateSeatsTotalPaisa(matched, pricing),
-      strategy: 'manual',
-      reason: `Manual selection (${matched.map((s) => s.seatId).join(', ')})`,
-    };
+
+    // 2. If 1st Choice is booked/partial and 2nd Choice is fully available, prefer exact 2nd Choice!
+    if (validManual.length === 0 && secondarySeatIds.length > 0) {
+      const secReq = new Set(secondarySeatIds.map((id) => id.toUpperCase()));
+      const validSecondary = available.filter((s) => secReq.has(s.seatId.toUpperCase()));
+      const secTarget = Math.max(count, secondarySeatIds.length > count ? secondarySeatIds.length : count);
+      if (validSecondary.length >= secTarget && secTarget > 0) {
+        const picked = validSecondary.slice(0, secTarget);
+        return {
+          seats: picked,
+          seatIds: picked.map((s) => s.seatId),
+          totalPaisa: calculateSeatsTotalPaisa(picked, pricing),
+          strategy: 'best-available-fallback',
+          reason: `1st Choice booked (${missingIds.join(', ')}) → locked 2nd Choice (${picked.map((s) => s.seatId).join(', ')})`,
+        };
+      }
+    }
+
+    // Determine anchor row & column from 1st Choice seats (even if booked) for Next-Side & Next-Front fallback
+    const anchorSeats = seats.filter((s) => requested.has(s.seatId.toUpperCase()));
+    const anchor = validManual[0] ?? anchorSeats[0];
+    const anchorRowIdx = anchor ? rowOrder.indexOf(anchor.row) : -1;
+    const anchorCol =
+      anchorSeats.length > 0
+        ? anchorSeats.reduce((sum, s) => sum + s.column, 0) / anchorSeats.length
+        : (anchor?.column ?? 0);
+
+    // 3. Partial 1st Choice match: keep open 1st Choice seat(s) and fill from Next Side -> Next Front -> closest
+    if (validManual.length > 0 && available.length >= targetCount) {
+      const chosenIds = new Set(validManual.map((s) => s.seatId.toUpperCase()));
+      const remainingPool = available.filter((s) => !chosenIds.has(s.seatId.toUpperCase()));
+      const needed = targetCount - validManual.length;
+
+      const rankedFill = [...remainingPool].sort((a, b) => {
+        // Prefer same row (Next Side), then rows toward screen (Next Front), then other rows
+        const rowRank = (r: string) => {
+          if (!anchor) return 100;
+          if (r === anchor.row) return 0; // Next Side
+          const idx = rowOrder.indexOf(r);
+          if (anchorRowIdx >= 0 && idx >= 0 && idx < anchorRowIdx) {
+            return 1 + (anchorRowIdx - idx); // Next Front (closest row toward screen first)
+          }
+          return 50 + Math.abs(idx - anchorRowIdx);
+        };
+        const rA = rowRank(a.row);
+        const rB = rowRank(b.row);
+        if (rA !== rB) return rA - rB;
+        return Math.abs(a.column - anchorCol) - Math.abs(b.column - anchorCol);
+      });
+
+      const fill = rankedFill.slice(0, needed);
+      const combined = [...validManual, ...fill];
+      const fillLabels = fill.map((s) => s.seatId).join(', ');
+      const missingNote = missingIds.length > 0 ? ` (${missingIds.join(', ')} already booked)` : '';
+      return {
+        seats: combined,
+        seatIds: combined.map((s) => s.seatId),
+        totalPaisa: calculateSeatsTotalPaisa(combined, pricing),
+        strategy: 'best-available-fallback',
+        reason: `Kept ${validManual.map((s) => s.seatId).join(', ')} + auto-filled nearest ${fillLabels}${missingNote}`,
+      };
+    }
+
+    // 4. All 1st Choice (and 2nd Choice if any) booked -> try Next Side Seats (same row as 1st Choice)
+    if (anchor && targetCount > 0) {
+      const sameRowPick = findClosestInRow(available, anchor.row, anchorCol, targetCount, !allowNonContiguous);
+      if (sameRowPick) {
+        return {
+          seats: sameRowPick,
+          seatIds: sameRowPick.map((s) => s.seatId),
+          totalPaisa: calculateSeatsTotalPaisa(sameRowPick, pricing),
+          strategy: 'best-available-fallback',
+          reason: `1st Choice booked → fallback Next Side in Row ${anchor.row} (${sameRowPick.map((s) => s.seatId).join(', ')})`,
+        };
+      }
+
+      // 5. Same row full -> try Next Front Seats (walk rows toward screen: anchorRowIdx - 1 down to 0)
+      if (anchorRowIdx > 0) {
+        for (let rIdx = anchorRowIdx - 1; rIdx >= 0; rIdx--) {
+          const frontRow = rowOrder[rIdx];
+          const frontPick = findClosestInRow(available, frontRow, anchorCol, targetCount, !allowNonContiguous);
+          if (frontPick) {
+            return {
+              seats: frontPick,
+              seatIds: frontPick.map((s) => s.seatId),
+              totalPaisa: calculateSeatsTotalPaisa(frontPick, pricing),
+              strategy: 'best-available-fallback',
+              reason: `1st Choice & Row ${anchor.row} full → fallback Next Front Row ${frontRow} (${frontPick.map((s) => s.seatId).join(', ')})`,
+            };
+          }
+        }
+      }
+    }
+
+    // 6. Still nothing -> fall through to standard optimal auto-selection below!
   }
 
   if (count <= 0 || available.length < count) return null;

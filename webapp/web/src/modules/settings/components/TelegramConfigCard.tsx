@@ -18,7 +18,7 @@ export function TelegramConfigCard({ settings, testing, onTest }: TelegramConfig
           </h2>
         </div>
         <span
-          className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+          className={`shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
             settings?.telegramConfigured
               ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
               : 'border-rose-500/40 bg-rose-500/15 text-rose-300'

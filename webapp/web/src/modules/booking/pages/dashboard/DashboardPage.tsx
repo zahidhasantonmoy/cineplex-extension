@@ -24,8 +24,10 @@ import { SettingsPage, useSettings } from '@/modules/settings';
 import { AuditLogPanel, TasksPanel, useTasks } from '@/modules/tasks';
 import { ApiClientError, apiFetch } from '@/shared/api-client/client';
 import { ErrorCenter } from '@/shared/components/ErrorCenter';
+import { NotificationCenter } from '@/shared/components/NotificationCenter';
 import type {
   AppErrorEvent,
+  AppNotificationEvent,
   AuthSessionState,
   AvailabilityResponse,
   BookingTask,
@@ -48,7 +50,11 @@ import {
   matchesTimeWindow,
 } from '@/shared/utils/formatters';
 import { MiniSeatMap } from '../../components/MiniSeatMap';
-import { PaymentHandoffCard } from '../../components/PaymentHandoffCard';
+import { DualPaymentDeck } from '../../components/DualPaymentDeck';
+import {
+  ScheduleConfirmModal,
+  type ScheduleSummaryData,
+} from '../../components/ScheduleConfirmModal';
 
 interface DashboardPageProps {
   initialTab?: 'dashboard' | 'settings';
@@ -72,6 +78,14 @@ export function DashboardPage({
 }: DashboardPageProps) {
   const [activeTab, setActiveTab] = useState<'dashboard' | 'settings'>(initialTab);
   const [errors, setErrors] = useState<AppErrorEvent[]>([]);
+  const [notifications, setNotifications] = useState<AppNotificationEvent[]>([]);
+
+  const pushNotification = useCallback((note: AppNotificationEvent) => {
+    setNotifications((prev) => [note, ...prev.filter((n) => n.id !== note.id)].slice(0, 5));
+    window.setTimeout(() => {
+      setNotifications((prev) => prev.filter((n) => n.id !== note.id));
+    }, 9000);
+  }, []);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -128,6 +142,7 @@ export function DashboardPage({
     testingTelegram,
     message: settingsMsg,
     saveSessionToken,
+    saveBackupSession,
     startBrowserLogin,
     saveDefaults,
     testTelegram,
@@ -144,13 +159,17 @@ export function DashboardPage({
     tasks,
     logs,
     activeHandoff,
+    activeBackupHandoff,
+    activeBackupReason,
     setActiveHandoff,
+    setActiveBackupHandoff,
     createTask,
     runTaskNow,
     toggleTaskStatus,
     releaseHold,
+    switchToCard,
     deleteTask,
-  } = useTasks(handleAuthUpdated, pushError);
+  } = useTasks(handleAuthUpdated, pushError, pushNotification);
 
   // Live Catalog
   const [venues, setVenues] = useState<Venue[]>([]);
@@ -161,9 +180,14 @@ export function DashboardPage({
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const autoSyncSec = settings?.defaults.autoSyncSec ?? 10;
   const [syncCountdown, setSyncCountdown] = useState(autoSyncSec);
+  const [serverOffsetMs, setServerOffsetMs] = useState(0);
+  const [serverClockSynced, setServerClockSynced] = useState(false);
+  const [clockNowMs, setClockNowMs] = useState(() => Date.now());
 
   // Draft Booking / Task Form State
   const defaultsAppliedRef = useRef(false);
+  const unlistedModeRef = useRef(false);
+  const [unlistedMode, setUnlistedMode] = useState(false);
   const [label, setLabel] = useState('');
   const [venueId, setVenueId] = useState('');
   const [backupVenueIds, setBackupVenueIds] = useState<string[]>([]);
@@ -185,20 +209,35 @@ export function DashboardPage({
   const [fallbackToAnyCategory, setFallbackToAnyCategory] = useState(true);
   const [cascadeFallback, setCascadeFallback] = useState(true);
   const [maxTotalBdt, setMaxTotalBdt] = useState(0);
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState(() => {
+    try {
+      return localStorage.getItem('sc_webapp_saved_phone') ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('sslcommerz-banglaqr');
   const [launchMode, setLaunchMode] = useState<'now' | 'schedule'>('now');
   const [scheduledAtLocal, setScheduledAtLocal] = useState('');
+  const [preFireLeadMs, setPreFireLeadMs] = useState(350);
   const [submittingTask, setSubmittingTask] = useState(false);
+  const [pendingScheduleSummary, setPendingScheduleSummary] =
+    useState<ScheduleSummaryData | null>(null);
 
   // Live Seat Map & Hall Seat Map (for hall-derived seat types)
   const [availability, setAvailability] = useState<AvailabilityResponse | null>(null);
   const [seatsLoading, setSeatsLoading] = useState(false);
   const [manualSeatIds, setManualSeatIds] = useState<string[]>([]);
+  const [secondarySeatIds, setSecondarySeatIds] = useState<string[]>([]);
+  const [activeChoiceTab, setActiveChoiceTab] = useState<'primary' | 'secondary'>('primary');
+  const [useBackupDualFire, setUseBackupDualFire] = useState(false);
+  const [backupFireDelayMs, setBackupFireDelayMs] = useState(150);
   const [hallSeatMap, setHallSeatMap] = useState<HallSeatMap | null>(null);
   const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
   const [readinessBusy, setReadinessBusy] = useState(false);
-  const [switchingToCard, setSwitchingToCard] = useState(false);
+  const [switchingAccount, setSwitchingAccount] = useState<'primary' | 'backup' | null>(null);
+  const [releasingAccount, setReleasingAccount] = useState<'primary' | 'backup' | 'all' | null>(null);
+  const [relockingNext, setRelockingNext] = useState(false);
   const [formBanner, setFormBanner] = useState<{
     type: 'ok' | 'err';
     text: string;
@@ -211,7 +250,14 @@ export function DashboardPage({
     const d = settings.defaults;
     if (d.venueId) setVenueId(d.venueId);
     if (d.backupVenueIds.length) setBackupVenueIds(d.backupVenueIds);
-    if (d.phone) setPhone(d.phone);
+    if (d.phone) {
+      setPhone(d.phone);
+      try {
+        localStorage.setItem('sc_webapp_saved_phone', d.phone);
+      } catch {
+        // ignore
+      }
+    }
     setPaymentMethod(d.paymentMethod);
     setSeatCount(d.seatCount);
     setZone(d.zone);
@@ -224,12 +270,20 @@ export function DashboardPage({
     async (silent = false) => {
       if (!silent) setCatalogLoading(true);
       try {
+        const reqStart = Date.now();
         const data = await apiFetch<{
           venues: Venue[];
           halls: Hall[];
           movies: Movie[];
           shows: Showtime[];
+          clock?: { serverNowMs: number; kiCholeNowMs: number; offsetMs: number; synced: boolean };
         }>('/api/catalog/bootstrap');
+        const reqEnd = Date.now();
+        if (data.clock) {
+          const clientMid = Math.round((reqStart + reqEnd) / 2);
+          setServerOffsetMs(data.clock.kiCholeNowMs - clientMid);
+          setServerClockSynced(data.clock.synced);
+        }
         setVenues(data.venues);
         setHalls(data.halls);
         setMovies(data.movies);
@@ -240,9 +294,10 @@ export function DashboardPage({
             ? curr
             : (data.venues.find((v) => v.shortCode === 'BSC')?.id ?? data.venues[0]?.id ?? '')
         );
-        setMovieId((curr) =>
-          curr && data.movies.some((m) => m.id === curr) ? curr : (data.movies[0]?.id ?? '')
-        );
+        setMovieId((curr) => {
+          if (unlistedModeRef.current) return '';
+          return curr && data.movies.some((m) => m.id === curr) ? curr : (data.movies[0]?.id ?? '');
+        });
         setSyncCountdown(autoSyncSec);
       } catch (err) {
         if (!silent) reportClientError('catalog', err);
@@ -255,6 +310,8 @@ export function DashboardPage({
 
   useEffect(() => {
     void loadCatalog(false);
+    const tick = setInterval(() => setClockNowMs(Date.now()), 1000);
+    return () => clearInterval(tick);
   }, [loadCatalog]);
 
   // Live Auto-Sync
@@ -333,21 +390,15 @@ export function DashboardPage({
     [shows, movieId, venueId]
   );
 
-  // Strictly true ONLY when an upcoming movie (no shows yet) is selected
+  // Strictly true when an unlisted movie (movieId === '') or upcoming movie (no shows yet) is selected
   const isUpcomingMovieSelected = useMemo(() => {
+    if (!movieId) return true;
     if (!selectedMovie) return false;
     return (
       Boolean(selectedMovie.isUpcoming && !selectedMovie.isNowShowing) ||
       (showsForMovieAndBranch.length === 0 && otherBranchesForMovie.length === 0)
     );
-  }, [selectedMovie, showsForMovieAndBranch.length, otherBranchesForMovie.length]);
-
-  // Auto-switch launch mode to 'schedule' when user selects an upcoming movie
-  useEffect(() => {
-    if (isUpcomingMovieSelected) {
-      setLaunchMode('schedule');
-    }
-  }, [isUpcomingMovieSelected]);
+  }, [movieId, selectedMovie, showsForMovieAndBranch.length, otherBranchesForMovie.length]);
 
   const availableDates = useMemo(() => {
     const map = new Map<string, number>();
@@ -359,12 +410,29 @@ export function DashboardPage({
       .map(([d, bookable]) => ({ date: d, bookable }));
   }, [showsForMovieAndBranch]);
 
+  // True when user picks a Future Date (e.g. Day 4+) not yet open in Star Cineplex's 3-day window
+  const isFutureUnopenedDate = useMemo(
+    () => Boolean(date && !availableDates.some((d) => d.date === date)),
+    [date, availableDates]
+  );
+
+  const showFutureDropOptions = isUpcomingMovieSelected || isFutureUnopenedDate;
+
+  // Auto-switch launch mode to 'schedule' for upcoming/unlisted OR Day 4+ future date
   useEffect(() => {
-    if (availableDates.length > 0 && (!date || !availableDates.some((d) => d.date === date))) {
-      if (!isUpcomingMovieSelected) {
-        setDate(availableDates[0].date);
-        setShowId('');
+    if (showFutureDropOptions) {
+      setLaunchMode('schedule');
+      if (isUpcomingMovieSelected) {
+        setDateMode((prev) => (prev === 'exact' && !date ? 'any-open' : prev));
       }
+    }
+  }, [showFutureDropOptions, isUpcomingMovieSelected, date]);
+
+  // Only auto-default to first available date when date is completely empty (NEVER overwrite a Day 4+ future date!)
+  useEffect(() => {
+    if (availableDates.length > 0 && !date && !isUpcomingMovieSelected) {
+      setDate(availableDates[0].date);
+      setShowId('');
     }
   }, [availableDates, date, isUpcomingMovieSelected]);
 
@@ -379,11 +447,67 @@ export function DashboardPage({
     [halls, venueId]
   );
 
+  // Real supported cinema formats per Hall derived from live shows
+  const hallFormatsMap = useMemo(() => {
+    const map = new Map<string, string[]>();
+    const temp = new Map<string, Set<string>>();
+    for (const s of shows) {
+      if (!s.hallId || !s.format) continue;
+      const set = temp.get(s.hallId) ?? new Set<string>();
+      set.add(s.format.toUpperCase());
+      temp.set(s.hallId, set);
+    }
+    for (const [hId, set] of temp.entries()) {
+      map.set(hId, Array.from(set).sort());
+    }
+    return map;
+  }, [shows]);
+
+  // Formats actually available for the current Hall + Movie + Branch context
+  const availableFormats = useMemo(() => {
+    const set = new Set<string>();
+    if (hallFilter) {
+      for (const s of showsForMovieAndBranch) {
+        if (s.hallId === hallFilter && s.format) {
+          set.add(s.format.toUpperCase());
+        }
+      }
+      if (set.size === 0) {
+        for (const f of hallFormatsMap.get(hallFilter) ?? []) {
+          set.add(f);
+        }
+      }
+    } else {
+      for (const s of showsForMovieAndBranch) {
+        if (s.format) set.add(s.format.toUpperCase());
+      }
+      if (set.size === 0 && selectedMovie?.formats?.length) {
+        for (const f of selectedMovie.formats) {
+          set.add(f.toUpperCase());
+        }
+      }
+    }
+    const list = Array.from(set).sort();
+    return list.length > 0 ? list : ['2D'];
+  }, [hallFilter, showsForMovieAndBranch, hallFormatsMap, selectedMovie?.formats]);
+
+  // Auto-reset preferredFormat if the newly selected hall/movie does not support it (e.g. 3D in a 2D-only hall)
+  useEffect(() => {
+    if (
+      preferredFormat !== 'any' &&
+      !availableFormats.includes(preferredFormat.toUpperCase())
+    ) {
+      setPreferredFormat('any');
+      setShowId('');
+    }
+  }, [availableFormats, preferredFormat]);
+
   const showsForDate = useMemo(
     () =>
       showsForMovieAndBranch
         .filter(
           (s) =>
+            isShowBookable(s) &&
             (!date || s.date === date) &&
             matchesTimeWindow(s.time, timeWindow, timeRangeStart, timeRangeEnd) &&
             (preferredFormat === 'any' ||
@@ -424,11 +548,40 @@ export function DashboardPage({
     [showsForDate, showId]
   );
 
+  // When a future date or upcoming movie has no live show yet, use a reference live show from the exact same Hall (or Branch) as a 1:1 Hall Blueprint!
+  const blueprintShow = useMemo(() => {
+    if (selectedShow) return null;
+    if (hallFilter) {
+      const sameHall = shows.find((s) => s.hallId === hallFilter);
+      if (sameHall) return sameHall;
+    }
+    if (showsForMovieAndBranch.length > 0) {
+      return showsForMovieAndBranch[0];
+    }
+    if (venueId) {
+      return shows.find((s) => s.venueId === venueId) ?? null;
+    }
+    return null;
+  }, [selectedShow, hallFilter, shows, showsForMovieAndBranch, venueId]);
+
+  const effectiveMapShow = selectedShow ?? blueprintShow;
+  const isBlueprintMap = !selectedShow && Boolean(blueprintShow);
+
+  const displaySeats = useMemo(() => {
+    const raw = availability?.seats ?? [];
+    if (!isBlueprintMap) return raw;
+    return raw.map((s) => ({
+      ...s,
+      status: 'Available' as const,
+      onlineLocked: false,
+    }));
+  }, [availability?.seats, isBlueprintMap]);
+
   const activeHall = useMemo(() => {
-    const targetHallId = selectedShow?.hallId || hallFilter;
+    const targetHallId = effectiveMapShow?.hallId || hallFilter;
     if (!targetHallId) return null;
     return halls.find((h) => h.id === targetHallId) ?? null;
-  }, [halls, selectedShow?.hallId, hallFilter]);
+  }, [halls, effectiveMapShow?.hallId, hallFilter]);
 
   useEffect(() => {
     const seatMapId = activeHall?.seatMapId;
@@ -449,10 +602,15 @@ export function DashboardPage({
     };
   }, [activeHall?.seatMapId]);
 
-  // Dynamic Seat Type options derived from Selected Show pricing OR Selected Hall's seat-map sections
+  // Dynamic Seat Type options derived from Selected Show pricing, Selected Hall's seat-map sections, OR running movie's live shows!
   const seatCategoryOptions = useMemo(() => {
     const map = new Map<string, { value: string; label: string; price?: number }>();
-    for (const p of selectedShow?.pricing ?? []) {
+    const fallbackShowPricing =
+      selectedShow?.pricing ??
+      showsForMovieAndBranch.find((s) => (!hallFilter || s.hallId === hallFilter) && s.pricing?.length)
+        ?.pricing ??
+      [];
+    for (const p of fallbackShowPricing) {
       const key = p.category.toLowerCase();
       map.set(key, {
         value: p.category,
@@ -474,32 +632,116 @@ export function DashboardPage({
       }
     }
     return Array.from(map.values());
-  }, [selectedShow?.pricing, hallSeatMap]);
+  }, [selectedShow?.pricing, showsForMovieAndBranch, hallFilter, hallSeatMap]);
+
+  // Live Total Price Estimate for Payment section & Schedule Confirmation Modal
+  const priceEstimate = useMemo(() => {
+    const priceByCat = new Map<string, number>();
+    for (const opt of seatCategoryOptions) {
+      if (opt.price && opt.price > 0) {
+        priceByCat.set(opt.value.toLowerCase(), opt.price);
+      }
+    }
+
+    if (manualSeatIds.length > 0 && availability?.seats?.length) {
+      let sum = 0;
+      let pricedCount = 0;
+      for (const id of manualSeatIds) {
+        const seat = availability.seats.find((s) => s.seatId === id);
+        const p = seat ? priceByCat.get(seat.category.toLowerCase()) : undefined;
+        if (p) {
+          sum += p;
+          pricedCount += 1;
+        }
+      }
+      if (pricedCount > 0) {
+        return {
+          display: formatBdt(sum),
+          subtext: `${manualSeatIds.length} manual seat(s): ${manualSeatIds.join(', ')}`,
+          minPaisa: sum,
+          maxPaisa: sum,
+        };
+      }
+    }
+
+    if (category !== 'any') {
+      const unit = priceByCat.get(category.toLowerCase());
+      if (unit) {
+        const total = unit * seatCount;
+        const opt = seatCategoryOptions.find((o) => o.value.toLowerCase() === category.toLowerCase());
+        return {
+          display: formatBdt(total),
+          subtext: `${seatCount} × ${formatBdt(unit)} (${opt?.label ?? category})`,
+          minPaisa: total,
+          maxPaisa: total,
+        };
+      }
+    }
+
+    const prices = Array.from(priceByCat.values()).sort((a, b) => a - b);
+    if (prices.length > 0) {
+      const minTotal = prices[0] * seatCount;
+      const maxTotal = prices[prices.length - 1] * seatCount;
+      return {
+        display:
+          minTotal === maxTotal
+            ? formatBdt(minTotal)
+            : `${formatBdt(minTotal)} – ${formatBdt(maxTotal)}`,
+        subtext: `${seatCount} seat(s) · based on current hall pricing`,
+        minPaisa: minTotal,
+        maxPaisa: maxTotal,
+      };
+    }
+
+    return {
+      display: 'TBD at release',
+      subtext: `${seatCount} seat(s) · price confirmed when show opens`,
+      minPaisa: 0,
+      maxPaisa: 0,
+    };
+  }, [seatCategoryOptions, manualSeatIds, availability?.seats, category, seatCount]);
+
+  const loadAvailability = useCallback(
+    async (targetShowId: string) => {
+      if (!targetShowId) {
+        setAvailability(null);
+        return;
+      }
+      setSeatsLoading(true);
+      try {
+        const res = await apiFetch<AvailabilityResponse>(
+          `/api/catalog/shows/${targetShowId}/availability`
+        );
+        setAvailability(res);
+      } catch (err) {
+        setAvailability(null);
+        reportClientError('availability', err);
+      } finally {
+        setSeatsLoading(false);
+      }
+    },
+    [reportClientError]
+  );
 
   useEffect(() => {
-    if (!showId) {
-      setAvailability(null);
-      return;
+    void loadAvailability(effectiveMapShow?.id ?? '');
+  }, [effectiveMapShow?.id, loadAvailability]);
+
+  const handlePhoneChange = (nextPhone: string) => {
+    setPhone(nextPhone);
+    try {
+      localStorage.setItem('sc_webapp_saved_phone', nextPhone);
+    } catch {
+      // ignore
     }
-    let cancelled = false;
-    setSeatsLoading(true);
-    void apiFetch<AvailabilityResponse>(`/api/catalog/shows/${showId}/availability`)
-      .then((res) => {
-        if (!cancelled) setAvailability(res);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setAvailability(null);
-          reportClientError('availability', err);
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setSeatsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [showId, reportClientError]);
+  };
+
+  const persistPhoneToServer = (val: string) => {
+    const trimmed = val.trim();
+    if (trimmed && /^01[3-9]\d{8}$/.test(trimmed) && trimmed !== settings?.defaults.phone) {
+      void saveDefaults({ phone: trimmed });
+    }
+  };
 
   const handleRunReadiness = async () => {
     setReadinessBusy(true);
@@ -513,15 +755,10 @@ export function DashboardPage({
     }
   };
 
-  const handleSwitchHandoffToCard = async (taskId: string) => {
-    setSwitchingToCard(true);
+  const handleSwitchHandoffToCard = async (taskId: string, account?: 'primary' | 'backup') => {
+    setSwitchingAccount(account ?? 'primary');
     try {
-      const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${taskId}/switch-to-card`, {
-        method: 'POST',
-      });
-      if (res.task.handoff) {
-        setActiveHandoff(res.task.handoff);
-      }
+      await switchToCard(taskId, account);
       setFormBanner({
         type: 'ok',
         text: 'Switched Bangla QR → SSLCommerz Card Link (seat hold kept)!',
@@ -530,7 +767,39 @@ export function DashboardPage({
     } catch (err) {
       reportClientError('switch-to-card', err);
     } finally {
-      setSwitchingToCard(false);
+      setSwitchingAccount(null);
+    }
+  };
+
+  const handleReleaseHandoff = async (taskId: string, account?: 'primary' | 'backup') => {
+    setReleasingAccount(account ?? 'all');
+    try {
+      await releaseHold(taskId, account);
+    } catch (err) {
+      reportClientError('release-hold', err);
+    } finally {
+      setReleasingAccount(null);
+    }
+  };
+
+  const handleRelockNext = async (taskId: string) => {
+    setRelockingNext(true);
+    try {
+      const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${taskId}/relock-next`, {
+        method: 'POST',
+      });
+      if (res.task.handoff) {
+        setActiveHandoff(res.task.handoff);
+      }
+      setFormBanner({
+        type: 'ok',
+        text: `Released old seats & locked next best: ${res.task.handoff?.seatIds?.join(', ') ?? ''}`,
+        taskId,
+      });
+    } catch (err) {
+      reportClientError('relock-next', err);
+    } finally {
+      setRelockingNext(false);
     }
   };
 
@@ -559,57 +828,53 @@ export function DashboardPage({
     setScheduledAtLocal(toDatetimeLocalValue(d));
   };
 
-  const handleSubmitTask = async () => {
+  const executeCreateTask = async (runImmediately: boolean) => {
     setFormBanner(null);
-    const runImmediately = launchMode === 'now';
-
-    if (!runImmediately) {
-      const parsed = scheduledAtLocal ? Date.parse(scheduledAtLocal) : Number.NaN;
-      if (!scheduledAtLocal || Number.isNaN(parsed) || parsed <= Date.now() + 15_000) {
-        pushError({
-          id: crypto.randomUUID(),
-          source: 'schedule',
-          code: 'INVALID_SCHEDULE_TIME',
-          error: 'Future schedule time required',
-          detail: 'Pick a "Start At" date & time at least 1 minute in the future, or switch to Book Now.',
-          timestamp: new Date().toISOString(),
-        });
-        return;
-      }
+    if (!movieId && !titleKeyword.trim()) {
+      reportClientError(
+        'create-task',
+        new Error('Enter a Title Keyword when using "Not Listed Yet (Use Title Keyword Only)".')
+      );
+      return;
     }
-
     setSubmittingTask(true);
     try {
-      const movieTitle = selectedMovie?.title?.en ?? 'Movie';
+      const movieTitle =
+        selectedMovie?.title?.en ?? (titleKeyword.trim() || 'Unlisted Movie');
       const taskLabel = label.trim() || `${movieTitle} (${date || dateMode})`;
       const scheduledIso = scheduledAtLocal ? new Date(scheduledAtLocal).toISOString() : '';
 
+      persistPhoneToServer(phone);
       const { task, telegramWarning } = await createTask({
         label: taskLabel,
         venueId,
-        backupVenueIds: isUpcomingMovieSelected ? backupVenueIds : [],
+        backupVenueIds: showFutureDropOptions ? backupVenueIds : [],
         movieId,
         titleKeyword: isUpcomingMovieSelected ? titleKeyword : '',
         date,
-        dateMode: isUpcomingMovieSelected ? dateMode : 'exact',
+        dateMode: showFutureDropOptions ? dateMode : 'exact',
         timeWindow,
         timeRangeStart,
         timeRangeEnd,
         preferredFormat,
-        formatPriority: isUpcomingMovieSelected ? formatPriority : undefined,
+        formatPriority: showFutureDropOptions ? formatPriority : undefined,
         hallFilter,
         category,
         seatCount,
         zone,
         manualSeatIds: manualSeatIds.length > 0 ? manualSeatIds : undefined,
+        secondarySeatIds: secondarySeatIds.length > 0 ? secondarySeatIds : undefined,
+        useBackupDualFire,
+        backupFireDelayMs,
         allowNonContiguous,
         fallbackToAnyCategory,
         cascadeFallback,
         maxTotalPaisa: maxTotalBdt > 0 ? Math.round(maxTotalBdt * 100) : 0,
         phone,
         paymentMethod,
-        status: runImmediately ? 'paused' : 'scheduled',
+        status: runImmediately ? 'running' : 'scheduled',
         scheduledAt: runImmediately ? new Date().toISOString() : scheduledIso,
+        preFireLeadMs: runImmediately ? 0 : preFireLeadMs,
       });
 
       if (runImmediately) {
@@ -628,12 +893,79 @@ export function DashboardPage({
           taskId: task.id,
         });
       }
+      setPendingScheduleSummary(null);
       setLabel('');
     } catch (err) {
       reportClientError('create-task', err);
     } finally {
       setSubmittingTask(false);
     }
+  };
+
+  const handleSubmitTask = async () => {
+    setFormBanner(null);
+    const runImmediately = launchMode === 'now';
+
+    if (runImmediately) {
+      await executeCreateTask(true);
+      return;
+    }
+
+    const parsed = scheduledAtLocal ? Date.parse(scheduledAtLocal) : Number.NaN;
+    if (!scheduledAtLocal || Number.isNaN(parsed) || parsed <= Date.now() + 15_000) {
+      pushError({
+        id: crypto.randomUUID(),
+        source: 'schedule',
+        code: 'INVALID_SCHEDULE_TIME',
+        error: 'Future schedule time required',
+        detail:
+          'Pick a "Start At" date & time at least 1 minute in the future, or switch to Book Now.',
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const movieTitle = selectedMovie?.title?.en ?? 'Movie';
+    const taskLabel = label.trim() || `${movieTitle} (${date || dateMode})`;
+    const slotLabel =
+      timeWindow === 'custom'
+        ? `${formatShowTime12h(timeRangeStart)} – ${formatShowTime12h(timeRangeEnd)}`
+        : timeWindow === 'any'
+          ? 'Any Time'
+          : timeWindow.charAt(0).toUpperCase() + timeWindow.slice(1);
+
+    setPendingScheduleSummary({
+      taskLabel,
+      movieTitle,
+      branchName: currentVenue
+        ? `${currentVenue.name?.en ?? currentVenue.shortCode} (${currentVenue.shortCode})`
+        : 'Selected Branch',
+      hallName: activeHall
+        ? `${activeHall.name?.en ?? activeHall.id}${activeHall.tier ? ` · ${activeHall.tier}` : ''}`
+        : 'Any Hall',
+      dateLabel: date ? formatDateLabel(date) : isUpcomingMovieSelected ? dateMode : 'Any Open Date',
+      formatLabel:
+        preferredFormat === 'any'
+          ? `Any (${availableFormats.join('/')})`
+          : preferredFormat.toUpperCase(),
+      timeSlotLabel: slotLabel,
+      seatCount,
+      seatTypeLabel:
+        category === 'any'
+          ? `Any Seat Type${activeHall?.tier ? ` (${activeHall.tier})` : ''}`
+          : (seatCategoryOptions.find((o) => o.value === category)?.label ?? category),
+      zone,
+      manualSeatIds,
+      priceDisplay: priceEstimate.display,
+      priceSubtext: priceEstimate.subtext,
+      maxTotalBdt,
+      paymentMethod,
+      phone,
+      scheduledAtIso: new Date(parsed).toISOString(),
+      duplicateWarning: duplicateScheduledTask
+        ? `"${duplicateScheduledTask.label}" is already ${duplicateScheduledTask.status} for this movie & branch.`
+        : undefined,
+    });
   };
 
   // Summary counts for header strip
@@ -702,6 +1034,28 @@ export function DashboardPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {/* Live Synced Server Time */}
+            <div
+              data-testid="server-clock-pill"
+              title={
+                serverClockSynced
+                  ? `Synced with Star Cineplex / Ki Chole HTTP Date header (offset ${serverOffsetMs >= 0 ? '+' : ''}${serverOffsetMs}ms)`
+                  : 'VPS Server Time'
+              }
+              className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/35 bg-zinc-900 px-2.5 py-1 font-mono text-[10px] font-semibold text-amber-300"
+            >
+              <Clock className="h-3 w-3 text-amber-400" />
+              <span>
+                {serverClockSynced ? 'SC' : 'SRV'}{' '}
+                {new Date(clockNowMs + serverOffsetMs).toLocaleTimeString('en-US', {
+                  hour12: true,
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+              </span>
+            </div>
+
             <button
               type="button"
               onClick={() => switchTab('settings')}
@@ -758,6 +1112,14 @@ export function DashboardPage({
         </div>
       </header>
 
+      {/* Top Live Notification Center (Triggered, Booked, Released, Dual-Fire) */}
+      <NotificationCenter
+        notifications={notifications}
+        onDismiss={(id) => setNotifications((prev) => prev.filter((n) => n.id !== id))}
+        onClearAll={() => setNotifications([])}
+        onOpenTask={(tid) => onNavigate(`/tasks/${tid}`)}
+      />
+
       {/* Guided Error Center */}
       <ErrorCenter
         errors={errors}
@@ -775,25 +1137,47 @@ export function DashboardPage({
           savingDefaults={savingDefaults}
           testingTelegram={testingTelegram}
           onSaveSession={saveSessionToken}
+          onSaveBackupSession={saveBackupSession}
           onBrowserLogin={startBrowserLogin}
           onSaveDefaults={saveDefaults}
           onTestTelegram={testTelegram}
         />
       ) : (
         <main className="mx-auto max-w-7xl space-y-4 p-4">
+          {/* Full-Width Side-by-Side Dual Payment Deck when BOTH Primary & Backup holds are active */}
+          {activeHandoff && activeBackupHandoff && (
+            <DualPaymentDeck
+              primaryHandoff={activeHandoff}
+              backupHandoff={activeBackupHandoff}
+              backupStatusReason={activeBackupReason}
+              releasingAccount={releasingAccount}
+              switchingAccount={switchingAccount}
+              relocking={relockingNext}
+              onSwitchToCard={handleSwitchHandoffToCard}
+              onRelockNext={handleRelockNext}
+              onReleaseHold={handleReleaseHandoff}
+            />
+          )}
+
           {/* Quick Status Strip + Check Readiness */}
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="grid flex-1 grid-cols-3 gap-2.5 sm:max-w-lg">
-              <div className="rounded-xl border border-sky-500/25 bg-zinc-900/70 px-3 py-2">
-                <p className="font-mono text-[10px] text-sky-300 uppercase">Scheduled</p>
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="grid w-full grid-cols-3 gap-2 sm:max-w-lg">
+              <div className="min-w-0 rounded-xl border border-sky-500/25 bg-zinc-900/70 px-2.5 py-2 sm:px-3">
+                <p className="truncate font-mono text-[9px] text-sky-300 uppercase sm:text-[10px]">
+                  Scheduled
+                </p>
                 <p className="font-mono text-base font-bold text-white">{taskStats.scheduled}</p>
               </div>
-              <div className="rounded-xl border border-amber-400/25 bg-zinc-900/70 px-3 py-2">
-                <p className="font-mono text-[10px] text-amber-300 uppercase">Pay Ready</p>
+              <div className="min-w-0 rounded-xl border border-amber-400/25 bg-zinc-900/70 px-2.5 py-2 sm:px-3">
+                <p className="truncate font-mono text-[9px] text-amber-300 uppercase sm:text-[10px]">
+                  Pay Ready
+                </p>
                 <p className="font-mono text-base font-bold text-white">{taskStats.held}</p>
               </div>
-              <div className="rounded-xl border border-emerald-500/25 bg-zinc-900/70 px-3 py-2">
-                <p className="font-mono text-[10px] text-emerald-300 uppercase">Successful</p>
+              <div className="min-w-0 rounded-xl border border-emerald-500/25 bg-zinc-900/70 px-2.5 py-2 sm:px-3">
+                <p className="truncate font-mono text-[9px] text-emerald-300 uppercase sm:text-[10px]">
+                  Successful
+                </p>
                 <p className="font-mono text-base font-bold text-white">{taskStats.completed}</p>
               </div>
             </div>
@@ -802,7 +1186,7 @@ export function DashboardPage({
               type="button"
               disabled={readinessBusy}
               onClick={() => void handleRunReadiness()}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-900/45 disabled:opacity-50"
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-900/45 disabled:opacity-50 sm:w-auto"
             >
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
               {readinessBusy ? 'Checking Readiness...' : 'Check Readiness'}
@@ -891,8 +1275,11 @@ export function DashboardPage({
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
-                    <label htmlFor="branch-select" className="text-xs font-medium text-zinc-300">
-                      Branch
+                    <label
+                      htmlFor="branch-select"
+                      className="flex items-center gap-1 text-xs font-medium text-zinc-300"
+                    >
+                      <MapPin className="h-3 w-3 text-amber-400" /> Branch
                     </label>
                     <select
                       id="branch-select"
@@ -925,7 +1312,11 @@ export function DashboardPage({
                         id="movie-select"
                         value={movieId}
                         onChange={(e) => {
-                          setMovieId(e.target.value);
+                          const val = e.target.value;
+                          const isUnlisted = val === '';
+                          unlistedModeRef.current = isUnlisted;
+                          setUnlistedMode(isUnlisted);
+                          setMovieId(val);
                           setDate('');
                           setShowId('');
                           setManualSeatIds([]);
@@ -933,6 +1324,7 @@ export function DashboardPage({
                         className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400"
                       >
                         {movies.length === 0 && <option value="">Loading movies...</option>}
+                        <option value="">Not Listed Yet (Use Title Keyword Only)</option>
                         {playingHereMovies.length > 0 && (
                           <optgroup
                             label={`Now Showing at ${currentVenue?.shortCode ?? 'Branch'} (${playingHereMovies.length})`}
@@ -1028,8 +1420,8 @@ export function DashboardPage({
                 )}
               </section>
 
-              {/* STEP 2 — Date, Format & Showtime (Progressive: appears once movie selected) */}
-              {selectedMovie && (
+              {/* STEP 2 — Date, Format & Showtime (Progressive: appears once movie selected or unlisted mode) */}
+              {(selectedMovie || unlistedMode) && (
                 <section className="animate-step-in space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/75 p-4 shadow-sm transition hover:border-zinc-700/80">
                   <div className="flex items-center gap-2">
                     <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-amber-400/15 font-mono text-[11px] font-bold text-amber-400">
@@ -1083,30 +1475,71 @@ export function DashboardPage({
                       </div>
                     )}
 
-                    {isUpcomingMovieSelected && (
-                      <div className="flex items-center gap-2 pt-0.5">
-                        <label
-                          htmlFor="future-date-input"
-                          className="shrink-0 text-[11px] text-zinc-400"
-                        >
-                          Target Release Date:
-                        </label>
-                        <input
-                          id="future-date-input"
-                          type="date"
-                          value={date}
-                          onChange={(e) => {
-                            setDate(e.target.value);
-                            setShowId('');
-                          }}
-                          className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
-                        />
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <label
+                        htmlFor="future-date-input"
+                        className="shrink-0 text-[11px] text-zinc-400"
+                      >
+                        Future Date (Day 4+):
+                      </label>
+                      <input
+                        id="future-date-input"
+                        type="date"
+                        value={date}
+                        onChange={(e) => {
+                          setDate(e.target.value);
+                          setShowId('');
+                          setManualSeatIds([]);
+                        }}
+                        className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                      />
+                    </div>
+
+                    {isFutureUnopenedDate && !isUpcomingMovieSelected && (
+                      <div className="animate-card-in rounded-xl border border-sky-500/35 bg-sky-950/25 px-3 py-2 text-[11px] text-sky-200">
+                        <strong>Future Date ({formatDateLabel(date)})</strong> is beyond the current
+                        3-day open window — Hall, Format &amp; Seat Type are loaded from this
+                        movie&apos;s live halls so you can schedule the drop now.
                       </div>
                     )}
                   </div>
 
-                  {/* Format, Time Slot & Hall */}
+                  {/* Hall (FIRST) → Hall-Dependent Format → Time Slot */}
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="hall-filter-select"
+                        className="text-xs font-medium text-zinc-300"
+                      >
+                        Hall ({hallsForBranch.length})
+                      </label>
+                      <select
+                        id="hall-filter-select"
+                        value={hallFilter}
+                        onChange={(e) => {
+                          setHallFilter(e.target.value);
+                          setShowId('');
+                        }}
+                        className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                      >
+                        <option value="">Any Hall</option>
+                        {hallsForBranch.map((h) => {
+                          const hFormats = hallFormatsMap.get(h.id);
+                          const fmtTag = hFormats?.length ? hFormats.join('/') : '';
+                          return (
+                            <option key={h.id} value={h.id}>
+                              {h.name?.en ?? h.id}
+                              {h.tier || h.hallType ? ` · ${h.tier ?? h.hallType}` : ''}
+                              {fmtTag ? ` (${fmtTag})` : ''}
+                              {h.capacity || h.totalSeats
+                                ? ` · ${h.capacity ?? h.totalSeats} seats`
+                                : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+
                     <div className="space-y-1">
                       <label htmlFor="format-select" className="text-xs font-medium text-zinc-300">
                         Format
@@ -1120,10 +1553,20 @@ export function DashboardPage({
                         }}
                         className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
                       >
-                        <option value="any">Any Format</option>
-                        <option value="3D">3D</option>
-                        <option value="2D">2D</option>
+                        <option value="any">
+                          Any Format ({availableFormats.join(' / ')})
+                        </option>
+                        {availableFormats.map((fmt) => (
+                          <option key={fmt} value={fmt}>
+                            {fmt}
+                          </option>
+                        ))}
                       </select>
+                      {hallFilter && availableFormats.length === 1 && (
+                        <p className="font-mono text-[10px] text-amber-300/90">
+                          {activeHall?.name?.en ?? 'Selected hall'} runs {availableFormats[0]} only
+                        </p>
+                      )}
                     </div>
 
                     <div className="space-y-1">
@@ -1147,33 +1590,6 @@ export function DashboardPage({
                         <option value="afternoon">Afternoon (12–5 PM)</option>
                         <option value="evening">Evening (5 PM+)</option>
                         <option value="custom">Custom Range</option>
-                      </select>
-                    </div>
-
-                    <div className="space-y-1">
-                      <label
-                        htmlFor="hall-filter-select"
-                        className="text-xs font-medium text-zinc-300"
-                      >
-                        Hall ({hallsForBranch.length})
-                      </label>
-                      <select
-                        id="hall-filter-select"
-                        value={hallFilter}
-                        onChange={(e) => {
-                          setHallFilter(e.target.value);
-                          setShowId('');
-                        }}
-                        className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
-                      >
-                        <option value="">Any Hall</option>
-                        {hallsForBranch.map((h) => (
-                          <option key={h.id} value={h.id}>
-                            {h.name?.en ?? h.id}
-                            {h.tier || h.hallType ? ` · ${h.tier ?? h.hallType}` : ''}
-                            {h.capacity || h.totalSeats ? ` (${h.capacity ?? h.totalSeats} seats)` : ''}
-                          </option>
-                        ))}
                       </select>
                     </div>
                   </div>
@@ -1219,30 +1635,34 @@ export function DashboardPage({
                     </div>
                   )}
 
-                  {/* CONDITIONAL: Upcoming-Only Options (HIDDEN for Now Showing movies!) */}
-                  {isUpcomingMovieSelected ? (
+                  {/* CONDITIONAL: Upcoming / Day 4+ Future Drop Options */}
+                  {showFutureDropOptions ? (
                     <div className="animate-card-in space-y-3 rounded-xl border border-amber-400/35 bg-amber-950/15 p-3">
                       <p className="text-[10px] font-bold tracking-wide text-amber-300 uppercase">
-                        Upcoming Drop Options
+                        {isUpcomingMovieSelected
+                          ? 'Upcoming Drop Options'
+                          : 'Future Date (Day 4+) Schedule Options'}
                       </p>
 
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                        <div className="space-y-1">
-                          <label
-                            htmlFor="title-keyword-input"
-                            className="text-[11px] text-zinc-300"
-                          >
-                            Title Keyword Fallback
-                          </label>
-                          <input
-                            id="title-keyword-input"
-                            type="text"
-                            placeholder="e.g. Avengers, Dune"
-                            value={titleKeyword}
-                            onChange={(e) => setTitleKeyword(e.target.value)}
-                            className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
-                          />
-                        </div>
+                        {isUpcomingMovieSelected && (
+                          <div className="space-y-1">
+                            <label
+                              htmlFor="title-keyword-input"
+                              className="text-[11px] text-zinc-300"
+                            >
+                              Title Keyword Fallback
+                            </label>
+                            <input
+                              id="title-keyword-input"
+                              type="text"
+                              placeholder="e.g. Avengers, Dune"
+                              value={titleKeyword}
+                              onChange={(e) => setTitleKeyword(e.target.value)}
+                              className="w-full rounded-lg border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
+                            />
+                          </div>
+                        )}
                         <div className="space-y-1">
                           <label htmlFor="date-mode-select" className="text-[11px] text-zinc-300">
                             Date Targeting
@@ -1334,7 +1754,7 @@ export function DashboardPage({
                         className="flex items-center gap-1 text-xs font-medium text-zinc-300"
                       >
                         <Clock className="h-3 w-3 text-amber-400" /> Choose Showtime (
-                        {showsForDate.length} available)
+                        {showsForDate.length} bookable)
                       </label>
                       <select
                         id="showtime-select"
@@ -1363,7 +1783,7 @@ export function DashboardPage({
               )}
 
               {/* STEP 3 — Seat Type & Preferences + LIVE SEAT MAP DIRECTLY BELOW */}
-              {selectedMovie && (
+              {(selectedMovie || unlistedMode) && (
                 <section className="animate-step-in space-y-3.5 rounded-2xl border border-zinc-800/90 bg-zinc-900/75 p-4 shadow-sm transition hover:border-zinc-700/80">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
@@ -1375,13 +1795,17 @@ export function DashboardPage({
                         Seat Type, Count &amp; Live Seat Map
                       </h2>
                     </div>
-                    {manualSeatIds.length > 0 && (
+                    {(manualSeatIds.length > 0 || secondarySeatIds.length > 0) && (
                       <button
                         type="button"
-                        onClick={() => setManualSeatIds([])}
+                        onClick={() => {
+                          setManualSeatIds([]);
+                          setSecondarySeatIds([]);
+                          setSeatCount(1);
+                        }}
                         className="text-[10px] font-semibold text-amber-400 hover:text-amber-300"
                       >
-                        Clear Manual ({manualSeatIds.length})
+                        Clear Picks ({manualSeatIds.length + secondarySeatIds.length})
                       </button>
                     )}
                   </div>
@@ -1498,32 +1922,72 @@ export function DashboardPage({
                     </div>
                   </div>
 
-                  {/* LIVE SEAT MAP DIRECTLY BELOW SEAT TYPE CONTROLS */}
-                  {!isUpcomingMovieSelected && selectedShow && (
+                  {/* LIVE SEAT MAP OR FUTURE-DATE HALL BLUEPRINT DIRECTLY BELOW SEAT TYPE CONTROLS */}
+                  {effectiveMapShow ? (
                     <div className="animate-card-in pt-1">
                       <MiniSeatMap
-                        seats={availability?.seats ?? []}
+                        seats={displaySeats}
                         loading={seatsLoading}
                         selectedSeatIds={manualSeatIds}
+                        secondarySeatIds={secondarySeatIds}
+                        activeChoiceTab={activeChoiceTab}
+                        onChangeChoiceTab={setActiveChoiceTab}
+                        seatCount={seatCount}
+                        onRefresh={() => void loadAvailability(effectiveMapShow.id)}
+                        hasBackupAccount={Boolean(settings?.backupAuth?.authenticated)}
+                        useBackupDualFire={useBackupDualFire}
+                        onToggleBackupDualFire={setUseBackupDualFire}
+                        backupFireDelayMs={backupFireDelayMs}
+                        onChangeBackupFireDelayMs={setBackupFireDelayMs}
+                        onOpenSettings={() => switchTab('settings')}
                         orientation={availability?.orientation}
                         aisleLayout={availability?.aisleLayout}
                         sectionBands={availability?.sectionBands}
-                        pricing={selectedShow.pricing}
+                        pricing={effectiveMapShow.pricing}
                         hallTier={activeHall?.tier ?? activeHall?.hallType}
                         activeCategory={category}
-                        onToggleSeat={(id) =>
-                          setManualSeatIds((prev) =>
-                            prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id]
-                          )
+                        isBlueprintMode={isBlueprintMap}
+                        blueprintHallLabel={
+                          activeHall
+                            ? `${activeHall.name?.en ?? activeHall.id}${hallFilter ? '' : ' (pick a specific Hall in Step 2 for exact match)'}`
+                            : undefined
                         }
+                        onToggleSeat={(id) => {
+                          if (activeChoiceTab === 'primary') {
+                            setSecondarySeatIds((sec) => sec.filter((s) => s !== id));
+                            setManualSeatIds((prev) => {
+                              const next = prev.includes(id)
+                                ? prev.filter((s) => s !== id)
+                                : [...prev, id].slice(0, 10);
+                              setSeatCount(Math.max(1, next.length));
+                              return next;
+                            });
+                          } else {
+                            setManualSeatIds((pri) => pri.filter((s) => s !== id));
+                            setSecondarySeatIds((prev) => {
+                              const next = prev.includes(id)
+                                ? prev.filter((s) => s !== id)
+                                : [...prev, id].slice(0, 10);
+                              if (manualSeatIds.length === 0) {
+                                setSeatCount(Math.max(1, next.length));
+                              }
+                              return next;
+                            });
+                          }
+                        }}
                       />
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-4 text-center text-[11px] text-zinc-400">
+                      Pick a Branch &amp; Hall in Steps 1–2 to load the Hall Blueprint seat map for
+                      this future date.
                     </div>
                   )}
                 </section>
               )}
 
               {/* STEP 4 — Payment & Launch Mode */}
-              {selectedMovie && (
+              {(selectedMovie || unlistedMode) && (
                 <section className="animate-step-in space-y-3.5 rounded-2xl border border-amber-400/25 bg-zinc-900/75 p-4 shadow-sm">
                   <div className="flex items-center gap-2">
                     <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-amber-400/15 font-mono text-[11px] font-bold text-amber-400">
@@ -1588,9 +2052,10 @@ export function DashboardPage({
                       <input
                         id="phone-input"
                         type="tel"
-                        placeholder="017XXXXXXXX"
+                        placeholder="017XXXXXXXX (auto-saved)"
                         value={phone}
-                        onChange={(e) => setPhone(e.target.value)}
+                        onChange={(e) => handlePhoneChange(e.target.value)}
+                        onBlur={(e) => persistPhoneToServer(e.target.value)}
                         className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
                       />
                     </div>
@@ -1677,6 +2142,35 @@ export function DashboardPage({
                         onChange={(e) => setScheduledAtLocal(e.target.value)}
                         className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
                       />
+
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
+                        <label
+                          htmlFor="pre-fire-lead-input"
+                          className="font-medium text-sky-200"
+                        >
+                          Server-Time Pre-Fire Lead (ms)
+                        </label>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            id="pre-fire-lead-input"
+                            data-testid="pre-fire-lead-input"
+                            type="number"
+                            min={0}
+                            max={3000}
+                            step={50}
+                            value={preFireLeadMs}
+                            onChange={(e) =>
+                              setPreFireLeadMs(
+                                Math.max(0, Math.min(3000, Number(e.target.value) || 0))
+                              )
+                            }
+                            className="w-20 rounded-lg border border-sky-500/40 bg-zinc-950 px-2 py-1 font-mono text-xs text-sky-200 outline-none focus:border-amber-400"
+                          />
+                          <span className="font-mono text-[10px] text-zinc-400">
+                            ms before SC time
+                          </span>
+                        </div>
+                      </div>
                       {duplicateScheduledTask && (
                         <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200">
                           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
@@ -1689,6 +2183,29 @@ export function DashboardPage({
                       )}
                     </div>
                   )}
+
+                  {/* Live Payment Total Price Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/35 bg-amber-400/10 px-3.5 py-2.5">
+                    <div>
+                      <p className="font-mono text-[10px] font-bold tracking-wide text-amber-300 uppercase">
+                        Estimated Total Price
+                      </p>
+                      <p className="text-[11px] text-zinc-300">{priceEstimate.subtext}</p>
+                    </div>
+                    <div className="text-right">
+                      <p
+                        data-testid="payment-total-price"
+                        className="font-mono text-base font-extrabold text-amber-300"
+                      >
+                        {priceEstimate.display}
+                      </p>
+                      {maxTotalBdt > 0 && priceEstimate.minPaisa > maxTotalBdt * 100 && (
+                        <p className="font-mono text-[10px] font-semibold text-rose-300">
+                          Above Max ৳{maxTotalBdt} cap!
+                        </p>
+                      )}
+                    </div>
+                  </div>
 
                   <button
                     type="button"
@@ -1712,27 +2229,31 @@ export function DashboardPage({
               )}
             </div>
 
-            {/* RIGHT COLUMN: Active Payment Card, Status-Tabbed Tasks & Live Logs */}
+            {/* RIGHT COLUMN: Single Active Payment Card, Status-Tabbed Tasks & Live Logs */}
             <div className="space-y-4 lg:col-span-5">
-              {activeHandoff && (
+              {(activeHandoff || activeBackupHandoff) && !(activeHandoff && activeBackupHandoff) && (
                 <div className="animate-card-in space-y-2">
-                  <PaymentHandoffCard
-                    handoff={activeHandoff}
-                    switchingToCard={switchingToCard}
+                  <DualPaymentDeck
+                    primaryHandoff={activeHandoff ?? undefined}
+                    backupHandoff={activeBackupHandoff ?? undefined}
+                    backupStatusReason={activeBackupReason}
+                    releasingAccount={releasingAccount}
+                    switchingAccount={switchingAccount}
+                    relocking={relockingNext}
                     onSwitchToCard={handleSwitchHandoffToCard}
-                    onReleaseHold={async (id) => {
-                      try {
-                        await releaseHold(id);
-                      } catch (err) {
-                        reportClientError('release-hold', err);
-                      }
+                    onRelockNext={handleRelockNext}
+                    onReleaseHold={handleReleaseHandoff}
+                    onDismiss={() => {
+                      setActiveHandoff(null);
+                      setActiveBackupHandoff(null);
                     }}
-                    onDismiss={() => setActiveHandoff(null)}
                   />
-                  {activeHandoff.taskId && (
+                  {(activeHandoff?.taskId ?? activeBackupHandoff?.taskId) && (
                     <button
                       type="button"
-                      onClick={() => onNavigate(`/tasks/${activeHandoff.taskId}`)}
+                      onClick={() =>
+                        onNavigate(`/tasks/${activeHandoff?.taskId ?? activeBackupHandoff?.taskId}`)
+                      }
                       className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-zinc-900 px-3 py-2 text-xs font-semibold text-amber-300 transition hover:bg-amber-400/15"
                     >
                       Open Dedicated Task Page
@@ -1744,6 +2265,8 @@ export function DashboardPage({
 
               <TasksPanel
                 tasks={tasks}
+                venues={venues}
+                halls={halls}
                 onRunNow={async (id) => {
                   try {
                     await runTaskNow(id);
@@ -1774,6 +2297,13 @@ export function DashboardPage({
           </div>
         </main>
       )}
+      {/* Schedule Confirmation Summary Modal */}
+      <ScheduleConfirmModal
+        summary={pendingScheduleSummary}
+        submitting={submittingTask}
+        onCancel={() => setPendingScheduleSummary(null)}
+        onConfirm={() => void executeCreateTask(false)}
+      />
     </div>
   );
 }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { selectOptimalSeats } from '../core/seatSelector.js';
-import { findBestShowtimeCascade } from '../core/showMatcher.js';
+import { findBestShowtimeCascade, resolveKeywordMovieIds } from '../core/showMatcher.js';
 import { matchesTimeWindow } from '../core/timeUtils.js';
 import type { Seat, Showtime } from '../core/types.js';
 import { AppDatabase } from '../db.js';
@@ -81,6 +81,112 @@ describe('VPS server core logic', () => {
       zone: 'middle',
     });
     assert.equal(pick?.seatIds.length, 2);
+  });
+
+  it('falls back to optimal available seats when manually selected seat is already booked', () => {
+    const seats: Seat[] = [
+      { seatId: 'E01', row: 'E', column: 1, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'E02', row: 'E', column: 2, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E03', row: 'E', column: 3, category: 'Regular', status: 'Available', onlineLocked: false },
+    ];
+    const pick = selectOptimalSeats({
+      seats,
+      pricing: [{ category: 'Regular', price: 40000 }],
+      count: 2,
+      category: 'any',
+      zone: 'middle',
+      manualSeatIds: ['E01'],
+    });
+    assert.ok(pick, 'should fall back instead of returning null');
+    assert.deepEqual(pick.seatIds, ['E02', 'E03']);
+  });
+
+  it('keeps manual seat and auto-fills adjacent seat when manual picks are fewer than seatCount', () => {
+    const seats: Seat[] = [
+      { seatId: 'E01', row: 'E', column: 1, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E02', row: 'E', column: 2, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E03', row: 'E', column: 3, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'F05', row: 'F', column: 5, category: 'Regular', status: 'Available', onlineLocked: false },
+    ];
+    const pick = selectOptimalSeats({
+      seats,
+      pricing: [{ category: 'Regular', price: 40000 }],
+      count: 2,
+      category: 'any',
+      zone: 'middle',
+      manualSeatIds: ['E02'],
+    });
+    assert.ok(pick, 'should return 2 seats including manual E02');
+    assert.equal(pick.seatIds.length, 2);
+    assert.ok(pick.seatIds.includes('E02'));
+    assert.ok(pick.seatIds.includes('E01') || pick.seatIds.includes('E03'));
+  });
+
+  it('falls back from booked 1st Choice to exact 2nd Choice seats', () => {
+    const seats: Seat[] = [
+      { seatId: 'D05', row: 'D', column: 5, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'D06', row: 'D', column: 6, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E05', row: 'E', column: 5, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'E06', row: 'E', column: 6, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'F05', row: 'F', column: 5, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'F06', row: 'F', column: 6, category: 'Regular', status: 'Available', onlineLocked: false },
+    ];
+    const pick = selectOptimalSeats({
+      seats,
+      pricing: [{ category: 'Regular', price: 40000 }],
+      count: 2,
+      category: 'any',
+      zone: 'middle',
+      manualSeatIds: ['E05', 'E06'],
+      secondarySeatIds: ['F05', 'F06'],
+    });
+    assert.ok(pick);
+    assert.deepEqual(pick.seatIds, ['F05', 'F06']);
+  });
+
+  it('falls back to Next Side seats (same row) when 1st & 2nd Choice are booked', () => {
+    const seats: Seat[] = [
+      { seatId: 'D05', row: 'D', column: 5, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'D06', row: 'D', column: 6, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E05', row: 'E', column: 5, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'E06', row: 'E', column: 6, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'E07', row: 'E', column: 7, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E08', row: 'E', column: 8, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'F05', row: 'F', column: 5, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'F06', row: 'F', column: 6, category: 'Regular', status: 'Booked', onlineLocked: false },
+    ];
+    const pick = selectOptimalSeats({
+      seats,
+      pricing: [{ category: 'Regular', price: 40000 }],
+      count: 2,
+      category: 'any',
+      zone: 'middle',
+      manualSeatIds: ['E05', 'E06'],
+      secondarySeatIds: ['F05', 'F06'],
+    });
+    assert.ok(pick);
+    assert.deepEqual(pick.seatIds, ['E07', 'E08']);
+  });
+
+  it('falls back to Next Front seats (row toward screen) when 1st Choice row is full', () => {
+    const seats: Seat[] = [
+      { seatId: 'D05', row: 'D', column: 5, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'D06', row: 'D', column: 6, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'E05', row: 'E', column: 5, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'E06', row: 'E', column: 6, category: 'Regular', status: 'Booked', onlineLocked: false },
+      { seatId: 'F05', row: 'F', column: 5, category: 'Regular', status: 'Available', onlineLocked: false },
+      { seatId: 'F06', row: 'F', column: 6, category: 'Regular', status: 'Available', onlineLocked: false },
+    ];
+    const pick = selectOptimalSeats({
+      seats,
+      pricing: [{ category: 'Regular', price: 40000 }],
+      count: 2,
+      category: 'any',
+      zone: 'back',
+      manualSeatIds: ['E05', 'E06'],
+    });
+    assert.ok(pick);
+    assert.deepEqual(pick.seatIds, ['D05', 'D06']);
   });
 
   it('persists tasks and settings in SQLite AppDatabase', () => {
@@ -192,5 +298,160 @@ describe('VPS server core logic', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('arms precision setTimeout for tasks within 10s without firing early before preFireLeadMs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cineplex-prec-'));
+    try {
+      const db = new AppDatabase(dir);
+      const events = new EventsHub();
+      const scheduler = new TaskScheduler(db, events, 60_000, 'http://localhost:4100');
+
+      const soonIso = new Date(Date.now() + 5_000).toISOString();
+      db.saveTask({
+        id: 'prec-task',
+        label: 'Precision Task',
+        venueId: 'v1',
+        backupVenueIds: [],
+        movieId: 'm1',
+        titleKeyword: '',
+        date: '2026-12-18',
+        dateMode: 'exact',
+        timeWindow: 'any',
+        timeRangeStart: '14:00',
+        timeRangeEnd: '21:00',
+        preferredFormat: 'any',
+        hallFilter: '',
+        category: 'any',
+        seatCount: 2,
+        zone: 'middle',
+        allowNonContiguous: false,
+        fallbackToAnyCategory: true,
+        cascadeFallback: true,
+        maxTotalPaisa: 0,
+        phone: '',
+        paymentMethod: 'sslcommerz-banglaqr',
+        scheduledAt: soonIso,
+        preFireLeadMs: 350,
+        preNotifySent: true,
+        status: 'scheduled',
+        statusReason: 'Scheduled',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      });
+
+      await scheduler.tick();
+      // Should still be scheduled (waiting on precision setTimeout at T-350ms, not fired early!)
+      assert.equal(db.getTask('prec-task')?.status, 'scheduled');
+      scheduler.stop();
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches unlisted movie ONLY by keyword aliases and never unrelated movies', () => {
+    const now = new Date('2026-12-10T10:00:00+06:00');
+    const movies = [
+      { id: 'm-other', title: { en: 'Clayface' } },
+      { id: 'm-target', title: { en: 'Avengers: Doomsday' } },
+    ];
+    const shows: Showtime[] = [
+      {
+        id: 's-other',
+        movieId: 'm-other',
+        venueId: 'v-cpu',
+        hallId: 'hall-royal',
+        date: '2026-12-20',
+        time: '18:00',
+        format: '3D',
+        status: 'Selling',
+        totalSeats: 100,
+        availableSeats: 50,
+        pricing: [{ category: 'Royal', price: 100000 }],
+      },
+      {
+        id: 's-target',
+        movieId: 'm-target',
+        venueId: 'v-cpu',
+        hallId: 'hall-royal',
+        date: '2026-12-20',
+        time: '19:00',
+        format: '3D',
+        status: 'Selling',
+        totalSeats: 100,
+        availableSeats: 50,
+        pricing: [{ category: 'Royal', price: 100000 }],
+      },
+    ];
+
+    const kwIds = resolveKeywordMovieIds(movies, 'Dune, Doomsday');
+    assert.deepEqual(kwIds, ['m-target']);
+
+    const matched = findBestShowtimeCascade({
+      shows,
+      movieId: '',
+      keywordMovieIds: kwIds,
+      primaryVenueId: 'v-cpu',
+      dateMode: 'any-open',
+      minSeats: 2,
+      now,
+    });
+    assert.equal(matched?.show.id, 's-target');
+
+    const noMatch = findBestShowtimeCascade({
+      shows,
+      movieId: '',
+      keywordMovieIds: resolveKeywordMovieIds(movies, 'Avatar'),
+      primaryVenueId: 'v-cpu',
+      dateMode: 'any-open',
+      minSeats: 2,
+      now,
+    });
+    assert.equal(noMatch, null);
+  });
+
+  it('cascades hallFilter to other halls when cascadeFallback is true', () => {
+    const now = new Date('2026-12-10T10:00:00+06:00');
+    const shows: Showtime[] = [
+      {
+        id: 's-vip',
+        movieId: 'm1',
+        venueId: 'v-cpu',
+        hallId: 'hall-vip',
+        date: '2026-12-20',
+        time: '19:00',
+        format: '3D',
+        status: 'Selling',
+        totalSeats: 100,
+        availableSeats: 20,
+        pricing: [{ category: 'VIP', price: 80000 }],
+      },
+    ];
+
+    const strictNull = findBestShowtimeCascade({
+      shows,
+      movieId: 'm1',
+      primaryVenueId: 'v-cpu',
+      dateMode: 'any-open',
+      hallFilter: 'hall-royal',
+      minSeats: 2,
+      cascadeFallback: false,
+      now,
+    });
+    assert.equal(strictNull, null);
+
+    const cascaded = findBestShowtimeCascade({
+      shows,
+      movieId: 'm1',
+      primaryVenueId: 'v-cpu',
+      dateMode: 'any-open',
+      hallFilter: 'hall-royal',
+      minSeats: 2,
+      cascadeFallback: true,
+      now,
+    });
+    assert.equal(cascaded?.show.id, 's-vip');
+    assert.equal(cascaded?.tier, 'tier2-primary-any-time');
   });
 });

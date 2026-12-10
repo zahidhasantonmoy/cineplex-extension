@@ -2,19 +2,39 @@ import { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/shared/api-client/client';
 import type {
   AppErrorEvent,
+  AppNotificationEvent,
   AuditLogEntry,
   AuthSessionState,
   BookingTask,
   PaymentHandoff,
 } from '@/shared/types';
 
+const NOTIFICATION_TITLES: Record<string, string> = {
+  TASK_CREATED: 'Task Scheduled',
+  TASK_TRIGGERED: 'Task Triggered',
+  DUAL_ACCOUNT_FIRE: 'Dual-Account Firing',
+  SEATS_LOCKED: 'Seats Locked',
+  HOLD_RELEASED: 'Seat Released',
+  BACKUP_HOLD_AUTO_RELEASED: 'Other Hold Auto-Released',
+  PAYMENT_SETTLED: 'Payment Confirmed!',
+  SWITCHED_TO_CARD: 'Switched to SSLCommerz Card',
+  RELOCK_NEXT: 'Re-Locked Next Best Seats',
+  ACCOUNT_FAILOVER: 'Backup Account Failover',
+  HOLD_EXPIRED: 'Seat Hold Expired',
+  PRIMARY_LOCK_FAILED: 'Primary Lock Retry/Notice',
+  BACKUP_LOCK_FAILED: 'Backup Account Notice',
+};
+
 export function useTasks(
   onAuthUpdated?: (auth: AuthSessionState) => void,
-  onError?: (err: AppErrorEvent) => void
+  onError?: (err: AppErrorEvent) => void,
+  onNotify?: (notification: AppNotificationEvent) => void
 ) {
   const [tasks, setTasks] = useState<BookingTask[]>([]);
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [activeHandoff, setActiveHandoff] = useState<PaymentHandoff | null>(null);
+  const [activeBackupHandoff, setActiveBackupHandoff] = useState<PaymentHandoff | null>(null);
+  const [activeBackupReason, setActiveBackupReason] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
 
   const refresh = useCallback(async () => {
@@ -25,9 +45,11 @@ export function useTasks(
       ]);
       setTasks(tRes.tasks);
       setLogs(lRes.logs);
-      const heldWithHandoff = tRes.tasks.find((t) => t.status === 'held' && t.handoff);
-      if (heldWithHandoff?.handoff) {
-        setActiveHandoff(heldWithHandoff.handoff);
+      const heldWithHandoff = tRes.tasks.find((t) => t.status === 'held' && (t.handoff || t.backupHandoff));
+      if (heldWithHandoff) {
+        setActiveHandoff(heldWithHandoff.handoff ?? null);
+        setActiveBackupHandoff(heldWithHandoff.backupHandoff ?? null);
+        setActiveBackupReason(heldWithHandoff.backupStatusReason);
       }
     } finally {
       setLoading(false);
@@ -51,8 +73,13 @@ export function useTasks(
           next[idx] = updated;
           return next;
         });
-        if (updated.handoff) {
-          setActiveHandoff(updated.handoff);
+        if (updated.handoff || updated.backupHandoff) {
+          setActiveHandoff(updated.handoff ?? null);
+          setActiveBackupHandoff(updated.backupHandoff ?? null);
+          setActiveBackupReason(updated.backupStatusReason);
+        } else if (updated.status === 'cancelled' || updated.status === 'completed') {
+          setActiveHandoff((curr) => (curr?.taskId === updated.id ? null : curr));
+          setActiveBackupHandoff((curr) => (curr?.taskId === updated.id ? null : curr));
         }
       } catch {
         // ignore parse errors
@@ -70,8 +97,12 @@ export function useTasks(
 
     es.addEventListener('handoff_ready', (ev) => {
       try {
-        const { handoff } = JSON.parse((ev as MessageEvent).data) as { handoff: PaymentHandoff };
+        const { handoff, backupHandoff } = JSON.parse((ev as MessageEvent).data) as {
+          handoff?: PaymentHandoff;
+          backupHandoff?: PaymentHandoff;
+        };
         if (handoff) setActiveHandoff(handoff);
+        if (backupHandoff !== undefined) setActiveBackupHandoff(backupHandoff ?? null);
       } catch {
         // ignore
       }
@@ -81,6 +112,18 @@ export function useTasks(
       try {
         const entry = JSON.parse((ev as MessageEvent).data) as AuditLogEntry;
         setLogs((prev) => [entry, ...prev].slice(0, 120));
+        const title = NOTIFICATION_TITLES[entry.action];
+        if (title && onNotify) {
+          onNotify({
+            id: entry.id,
+            level: entry.level,
+            action: entry.action,
+            title,
+            message: entry.message,
+            taskId: entry.taskId,
+            timestamp: entry.createdAt,
+          });
+        }
       } catch {
         // ignore
       }
@@ -107,7 +150,7 @@ export function useTasks(
     return () => {
       es.close();
     };
-  }, [onAuthUpdated, onError]);
+  }, [onAuthUpdated, onError, onNotify]);
 
   const createTask = useCallback(async (payload: Partial<BookingTask>) => {
     const res = await apiFetch<{ task: BookingTask; telegramWarning?: string }>('/api/tasks', {
@@ -137,13 +180,27 @@ export function useTasks(
     return res.task;
   }, []);
 
-  const releaseHold = useCallback(async (id: string) => {
+  const releaseHold = useCallback(async (id: string, account?: 'primary' | 'backup') => {
     const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${id}/release`, {
       method: 'POST',
-      body: '{}',
+      body: JSON.stringify(account ? { account } : {}),
     });
     setTasks((prev) => prev.map((t) => (t.id === id ? res.task : t)));
-    setActiveHandoff((curr) => (curr?.taskId === id ? null : curr));
+    setActiveHandoff((curr) => (curr?.taskId === id ? (res.task.handoff ?? null) : curr));
+    setActiveBackupHandoff((curr) =>
+      curr?.taskId === id ? (res.task.backupHandoff ?? null) : curr
+    );
+    return res.task;
+  }, []);
+
+  const switchToCard = useCallback(async (id: string, account?: 'primary' | 'backup') => {
+    const res = await apiFetch<{ task: BookingTask }>(`/api/tasks/${id}/switch-to-card`, {
+      method: 'POST',
+      body: JSON.stringify(account ? { account } : {}),
+    });
+    setTasks((prev) => prev.map((t) => (t.id === id ? res.task : t)));
+    setActiveHandoff(res.task.handoff ?? null);
+    setActiveBackupHandoff(res.task.backupHandoff ?? null);
     return res.task;
   }, []);
 
@@ -157,11 +214,15 @@ export function useTasks(
     logs,
     loading,
     activeHandoff,
+    activeBackupHandoff,
+    activeBackupReason,
     setActiveHandoff,
+    setActiveBackupHandoff,
     createTask,
     runTaskNow,
     toggleTaskStatus,
     releaseHold,
+    switchToCard,
     deleteTask,
   };
 }

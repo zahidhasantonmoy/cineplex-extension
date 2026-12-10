@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import fastifyStatic from '@fastify/static';
 import Fastify from 'fastify';
+import QRCode from 'qrcode';
+import { selectOptimalSeats } from './core/seatSelector.js';
 import { formatShowTime12h } from './core/timeUtils.js';
-import type { AppSettings, AuthSessionState, BookingTask, DefaultBookingPreferences } from './core/types.js';
-import { isValidBdPhone, isValidPaymentMethod, isValidUuid } from './core/validators.js';
+import type { AppSettings, AuthSessionState, BookingTask, DefaultBookingPreferences, PaymentHandoff } from './core/types.js';
+import { formatBdt, isValidBdPhone, isValidPaymentMethod, isValidUuid } from './core/validators.js';
 import { AppDatabase } from './db.js';
 import {
   clearSessionCookie,
@@ -20,19 +22,24 @@ import {
 import { startInteractiveBrowserLogin } from './services/browserAuth.js';
 import {
   cancelPaymentIntent,
+  extendLock,
   fetchActiveMovies,
+  fetchBanglaQrPayload,
   fetchHalls,
   fetchSeatMap,
   fetchShowAvailability,
   fetchShows,
   fetchVenues,
+  getKiCholeClock,
+  initiateCheckoutPayment,
+  lockSeats,
   releaseSeats,
   switchBanglaQrToCard,
   verifyAndExchangeSession,
 } from './services/cineplexClient.js';
 import { EventsHub } from './services/eventsHub.js';
 import { TaskScheduler } from './services/scheduler.js';
-import { sendTelegramMessage } from './services/telegram.js';
+import { sendTelegramMessage, sendTelegramQrPhoto } from './services/telegram.js';
 import { TelegramBotController } from './services/telegramBot.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -61,6 +68,8 @@ function buildPublicSettings(db: AppDatabase): AppSettings {
   return {
     hasKcSessionCookie: s.kcSessionCookie.trim().length > 0,
     hasManualAccessToken: s.manualAccessToken.trim().length > 0,
+    hasBackupKcSessionCookie: s.backupKcSessionCookie.trim().length > 0,
+    backupAuth: s.backupAuthState,
     telegramBotTokenMasked: maskSecret(s.telegramBotToken),
     telegramChatId: s.telegramChatId,
     telegramConfigured: Boolean(s.telegramBotToken.trim() && s.telegramChatId.trim()),
@@ -188,6 +197,8 @@ async function main(): Promise<void> {
   });
 
   // --- Catalog Proxy ---
+  app.get('/api/server-time', async () => getKiCholeClock());
+
   app.get('/api/catalog/bootstrap', async () => {
     const [venues, halls, movies, shows] = await Promise.all([
       fetchVenues(),
@@ -195,7 +206,7 @@ async function main(): Promise<void> {
       fetchActiveMovies(),
       fetchShows(),
     ]);
-    return { venues, halls, movies, shows };
+    return { venues, halls, movies, shows, clock: getKiCholeClock() };
   });
 
   app.get<{ Querystring: { movieId?: string; venueId?: string } }>(
@@ -361,6 +372,36 @@ async function main(): Promise<void> {
     return buildPublicSettings(db);
   });
 
+  app.post<{ Body: { backupKcSessionCookie?: string; clearBackupAuth?: boolean } }>(
+    '/api/auth/backup-session',
+    async (req) => {
+      if (req.body?.clearBackupAuth) {
+        db.updateSettings({
+          backupKcSessionCookie: '',
+          backupAuthState: { authenticated: false, mode: 'none', lastCheckedAt: new Date().toISOString() },
+        });
+        return buildPublicSettings(db);
+      }
+      const nextCookie = (req.body?.backupKcSessionCookie ?? '').trim();
+      const { authState } = await verifyAndExchangeSession({ kcSessionCookie: nextCookie });
+      db.updateSettings({
+        backupKcSessionCookie: nextCookie,
+        backupAuthState: authState,
+      });
+      const logEntry = db.addAuditLog({
+        id: randomUUID(),
+        level: authState.authenticated ? 'success' : 'warn',
+        action: 'BACKUP_AUTH_UPDATE',
+        message: authState.authenticated
+          ? `Backup failover account verified (${authState.user?.email ?? 'cookie'})`
+          : authState.error ?? 'Backup account verification failed',
+        createdAt: new Date().toISOString(),
+      });
+      events.broadcast('audit_log', logEntry);
+      return buildPublicSettings(db);
+    }
+  );
+
   app.post('/api/auth/browser-login', async (_req, reply) => {
     const result = await startInteractiveBrowserLogin(
       async (kcSessionCookie) => {
@@ -525,6 +566,12 @@ async function main(): Promise<void> {
       seatCount: Math.max(1, Math.min(10, Number(b.seatCount ?? 2))),
       zone: b.zone ?? 'middle',
       manualSeatIds: Array.isArray(b.manualSeatIds) && b.manualSeatIds.length > 0 ? b.manualSeatIds : undefined,
+      secondarySeatIds:
+        Array.isArray(b.secondarySeatIds) && b.secondarySeatIds.length > 0
+          ? b.secondarySeatIds
+          : undefined,
+      useBackupDualFire: Boolean(b.useBackupDualFire),
+      backupFireDelayMs: Math.max(0, Math.min(5000, Number(b.backupFireDelayMs ?? 150))),
       allowNonContiguous: Boolean(b.allowNonContiguous),
       fallbackToAnyCategory: b.fallbackToAnyCategory ?? true,
       cascadeFallback: b.cascadeFallback ?? true,
@@ -532,6 +579,7 @@ async function main(): Promise<void> {
       phone,
       paymentMethod,
       scheduledAt: b.scheduledAt ?? '',
+      preFireLeadMs: Math.max(0, Math.min(3000, Math.round(Number(b.preFireLeadMs ?? 350)))),
       preNotifySent: false,
       status: b.status ?? 'scheduled',
       statusReason: b.scheduledAt
@@ -624,121 +672,369 @@ async function main(): Promise<void> {
     }
   );
 
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/release', async (req, reply) => {
-    const task = db.getTask(req.params.id);
-    if (!task) {
-      return reply.code(404).send({
-        error: 'Task not found',
-        detail: `No task exists with ID ${req.params.id}.`,
-        code: 'TASK_NOT_FOUND',
-      });
-    }
-    const h = task.handoff;
-    if (h?.showId && h?.ticketId && h?.seatIds?.length) {
+  app.post<{ Params: { id: string }; Body?: { account?: 'primary' | 'backup' | 'all' } }>(
+    '/api/tasks/:id/release',
+    async (req, reply) => {
+      const task = db.getTask(req.params.id);
+      if (!task) {
+        return reply.code(404).send({
+          error: 'Task not found',
+          detail: `No task exists with ID ${req.params.id}.`,
+          code: 'TASK_NOT_FOUND',
+        });
+      }
+
+      const targetAccount = req.body?.account ?? 'all';
       const s = db.getSettings();
-      const session = await verifyAndExchangeSession({
-        kcSessionCookie: s.kcSessionCookie,
-        manualAccessToken: s.manualAccessToken,
-      });
-      if (session.accessToken) {
-        if (h.txnId) {
+
+      const releaseOne = async (hold: PaymentHandoff | undefined) => {
+        if (!hold?.showId || !hold?.ticketId || !hold?.seatIds?.length) return;
+        const useBackup = hold.usedAccount === 'backup' && Boolean(s.backupKcSessionCookie.trim());
+        const session = await verifyAndExchangeSession(
+          useBackup
+            ? { kcSessionCookie: s.backupKcSessionCookie }
+            : {
+                kcSessionCookie: s.kcSessionCookie,
+                manualAccessToken: s.manualAccessToken,
+              }
+        );
+        if (!session.accessToken) return;
+        if (hold.txnId) {
           await cancelPaymentIntent({
-            txnId: h.txnId,
-            ticketId: h.ticketId,
+            txnId: hold.txnId,
+            ticketId: hold.ticketId,
             accessToken: session.accessToken,
           });
         }
         await releaseSeats({
-          showId: h.showId,
-          ticketId: h.ticketId,
-          seatIds: h.seatIds,
+          showId: hold.showId,
+          ticketId: hold.ticketId,
+          seatIds: hold.seatIds,
           accessToken: session.accessToken,
         }).catch(() => null);
-      }
-    }
-    const updated: BookingTask = {
-      ...task,
-      status: 'cancelled',
-      statusReason: 'Hold released by user',
-      handoff: undefined,
-      updatedAt: new Date().toISOString(),
-    };
-    db.saveTask(updated);
-    events.broadcast('task_updated', updated);
-    const logEntry = db.addAuditLog({
-      id: randomUUID(),
-      taskId: task.id,
-      level: 'info',
-      action: 'HOLD_RELEASED',
-      message: `Released hold for "${task.label}".`,
-      createdAt: new Date().toISOString(),
-    });
-    events.broadcast('audit_log', logEntry);
-    return { task: updated };
-  });
+      };
 
-  app.post<{ Params: { id: string } }>('/api/tasks/:id/switch-to-card', async (req, reply) => {
+      let nextHandoff = task.handoff;
+      let nextBackupHandoff = task.backupHandoff;
+      const releasedLabels: string[] = [];
+
+      if (targetAccount === 'backup') {
+        if (task.backupHandoff) {
+          await releaseOne(task.backupHandoff);
+          releasedLabels.push(`2nd Choice (${task.backupHandoff.seatIds?.join(', ') ?? ''})`);
+          nextBackupHandoff = undefined;
+        }
+      } else if (targetAccount === 'primary') {
+        if (task.handoff) {
+          await releaseOne(task.handoff);
+          releasedLabels.push(`1st Choice (${task.handoff.seatIds?.join(', ') ?? ''})`);
+          // Promote backup hold to main slot if it's still active
+          nextHandoff = nextBackupHandoff;
+          nextBackupHandoff = undefined;
+        }
+      } else {
+        if (task.handoff) {
+          await releaseOne(task.handoff);
+          releasedLabels.push(task.handoff.seatIds?.join(', ') ?? '');
+          nextHandoff = undefined;
+        }
+        if (task.backupHandoff) {
+          await releaseOne(task.backupHandoff);
+          releasedLabels.push(task.backupHandoff.seatIds?.join(', ') ?? '');
+          nextBackupHandoff = undefined;
+        }
+      }
+
+      const stillHasHold = Boolean(nextHandoff || nextBackupHandoff);
+      const releasedSummary = releasedLabels.filter(Boolean).join(' & ');
+      const updated: BookingTask = {
+        ...task,
+        status: stillHasHold ? 'held' : 'cancelled',
+        statusReason: stillHasHold
+          ? `Released ${releasedSummary}; remaining hold still active for payment.`
+          : `Seat hold released${releasedSummary ? ` (${releasedSummary})` : ''}`,
+        handoff: nextHandoff,
+        backupHandoff: nextBackupHandoff,
+        updatedAt: new Date().toISOString(),
+      };
+      db.saveTask(updated);
+      events.broadcast('task_updated', updated);
+      const logEntry = db.addAuditLog({
+        id: randomUUID(),
+        taskId: task.id,
+        level: 'info',
+        action: 'HOLD_RELEASED',
+        message: `Seat released for "${task.label}"${releasedSummary ? `: ${releasedSummary}` : ''}.`,
+        createdAt: new Date().toISOString(),
+      });
+      events.broadcast('audit_log', logEntry);
+      return { task: updated };
+    }
+  );
+
+  app.post<{ Params: { id: string }; Body?: { account?: 'primary' | 'backup' } }>(
+    '/api/tasks/:id/switch-to-card',
+    async (req, reply) => {
+      const task = db.getTask(req.params.id);
+      const targetSlot = req.body?.account === 'backup' && task?.backupHandoff ? 'backup' : 'primary';
+      const h = targetSlot === 'backup' ? task?.backupHandoff : task?.handoff;
+      if (!task || !h) {
+        return reply.code(404).send({
+          error: 'Active hold not found',
+          detail: 'Task has no active Bangla QR hold to switch.',
+          code: 'HOLD_NOT_FOUND',
+        });
+      }
+      if (!h.txnId || !h.ticketId || !h.showId || !h.seatIds?.length) {
+        return reply.code(400).send({
+          error: 'Cannot switch payment channel',
+          detail: 'Missing transaction ID or lock ticket ID on this hold.',
+          code: 'INVALID_HOLD_STATE',
+        });
+      }
+      const s = db.getSettings();
+      const useBackup = h.usedAccount === 'backup' && Boolean(s.backupKcSessionCookie.trim());
+      const activeCookie = useBackup ? s.backupKcSessionCookie : s.kcSessionCookie;
+      const session = await verifyAndExchangeSession(
+        useBackup
+          ? { kcSessionCookie: s.backupKcSessionCookie }
+          : {
+              kcSessionCookie: s.kcSessionCookie,
+              manualAccessToken: s.manualAccessToken,
+            }
+      );
+      if (!session.accessToken || !activeCookie.trim()) {
+        return reply.code(401).send({
+          error: 'Session cookie required',
+          detail: 'Valid __Host-kc_session cookie is needed to switch Bangla QR to SSLCommerz.',
+          code: 'AUTH_REQUIRED',
+        });
+      }
+
+      const switched = await switchBanglaQrToCard({
+        txnId: h.txnId,
+        lockTicketId: h.ticketId,
+        accessToken: session.accessToken,
+        kcSessionCookie: activeCookie,
+        showId: h.showId,
+        seatIds: h.seatIds,
+        phone: task.phone || '01700000000',
+        shownTotalPaisa: h.amountPaisa ?? 0,
+      });
+
+      if (!switched.ok || !switched.checkoutUrl) {
+        return reply.code(400).send({
+          error: 'Switch to SSLCommerz failed',
+          detail: switched.error ?? 'Could not switch payment channel.',
+          code: 'SWITCH_FAILED',
+        });
+      }
+
+      const nextHandoff = {
+        ...h,
+        channel: 'sslcommerz' as const,
+        txnId: switched.txnId ?? h.txnId,
+        url: switched.checkoutUrl,
+        qrPayload: undefined,
+        qrDataUrl: undefined,
+        status: 'Pending',
+      };
+      const updated: BookingTask = {
+        ...task,
+        paymentMethod: 'sslcommerz',
+        statusReason: `Switched ${targetSlot === 'backup' ? '2nd Choice' : '1st Choice'} Bangla QR → SSLCommerz Card Link (hold kept)!`,
+        handoff: targetSlot === 'primary' ? nextHandoff : task.handoff,
+        backupHandoff: targetSlot === 'backup' ? nextHandoff : task.backupHandoff,
+        updatedAt: new Date().toISOString(),
+      };
+      db.saveTask(updated);
+      events.broadcast('task_updated', updated);
+      events.broadcast('handoff_ready', {
+        taskId: updated.id,
+        handoff: updated.handoff,
+        backupHandoff: updated.backupHandoff,
+      });
+      const logEntry = db.addAuditLog({
+        id: randomUUID(),
+        taskId: task.id,
+        level: 'success',
+        action: 'SWITCHED_TO_CARD',
+        message: `Switched Bangla QR to SSLCommerz link while keeping seat hold (${h.seatIds.join(', ')}).`,
+        createdAt: new Date().toISOString(),
+      });
+      events.broadcast('audit_log', logEntry);
+
+      const taskPageUrl = `${APP_PUBLIC_URL}/tasks/${updated.id}`;
+      if (s.telegramBotToken.trim() && s.telegramChatId.trim()) {
+        await sendTelegramMessage(
+          s.telegramBotToken,
+          s.telegramChatId,
+          `💳 <b>Switched to SSLCommerz Link (Hold Kept!)</b>\n• Task: <b>${updated.label}</b>\n• Seats: <b>${h.seatIds.join(', ')}</b>\n• Payment Link: ${nextHandoff.url}\n• Task Page: ${taskPageUrl}`,
+          [
+            { label: 'Pay Now (SSLCommerz)', url: nextHandoff.url },
+            { label: 'Open Task Page', url: taskPageUrl },
+          ]
+        );
+      }
+
+      return { task: updated };
+    }
+  );
+
+  app.post<{ Params: { id: string } }>('/api/tasks/:id/relock-next', async (req, reply) => {
     const task = db.getTask(req.params.id);
     if (!task || !task.handoff) {
       return reply.code(404).send({
         error: 'Active hold not found',
-        detail: 'Task has no active Bangla QR hold to switch.',
+        detail: 'Task has no active seat hold to release and re-lock.',
         code: 'HOLD_NOT_FOUND',
       });
     }
-    const h = task.handoff;
-    if (!h.txnId || !h.ticketId || !h.showId || !h.seatIds?.length) {
+    const oldHandoff = task.handoff;
+    if (!oldHandoff.showId || !oldHandoff.ticketId || !oldHandoff.seatIds?.length) {
       return reply.code(400).send({
-        error: 'Cannot switch payment channel',
-        detail: 'Missing transaction ID or lock ticket ID on this hold.',
+        error: 'Invalid hold state',
+        detail: 'Missing showId, ticketId, or seatIds on this hold.',
         code: 'INVALID_HOLD_STATE',
       });
     }
+
     const s = db.getSettings();
-    const session = await verifyAndExchangeSession({
-      kcSessionCookie: s.kcSessionCookie,
-      manualAccessToken: s.manualAccessToken,
-    });
-    if (!session.accessToken || !s.kcSessionCookie.trim()) {
+    const useBackup = oldHandoff.usedAccount === 'backup' && Boolean(s.backupKcSessionCookie.trim());
+    const activeCookie = useBackup ? s.backupKcSessionCookie : s.kcSessionCookie;
+    const session = await verifyAndExchangeSession(
+      useBackup
+        ? { kcSessionCookie: s.backupKcSessionCookie }
+        : { kcSessionCookie: s.kcSessionCookie, manualAccessToken: s.manualAccessToken }
+    );
+    if (!session.accessToken) {
       return reply.code(401).send({
-        error: 'Session cookie required',
-        detail: 'Valid __Host-kc_session cookie is needed to switch Bangla QR to SSLCommerz.',
+        error: 'Session expired',
+        detail: 'Refresh your Star Cineplex session cookie in Settings and retry.',
         code: 'AUTH_REQUIRED',
       });
     }
 
-    const switched = await switchBanglaQrToCard({
-      txnId: h.txnId,
-      lockTicketId: h.ticketId,
+    // 1. Release current hold first (strictly 1 active hold max!)
+    if (oldHandoff.txnId) {
+      await cancelPaymentIntent({
+        txnId: oldHandoff.txnId,
+        ticketId: oldHandoff.ticketId,
+        accessToken: session.accessToken,
+      });
+    }
+    await releaseSeats({
+      showId: oldHandoff.showId,
+      ticketId: oldHandoff.ticketId,
+      seatIds: oldHandoff.seatIds,
       accessToken: session.accessToken,
-      kcSessionCookie: s.kcSessionCookie,
-      showId: h.showId,
-      seatIds: h.seatIds,
-      phone: task.phone || '01700000000',
-      shownTotalPaisa: h.amountPaisa ?? 0,
+    }).catch(() => null);
+
+    // 2. Fetch fresh availability & exclude rejected seats
+    const [shows, { availability, affinityCookie }] = await Promise.all([
+      fetchShows().catch(() => []),
+      fetchShowAvailability(oldHandoff.showId),
+    ]);
+    const show = shows.find((sh) => sh.id === oldHandoff.showId);
+    const rejected = new Set(oldHandoff.seatIds.map((x) => x.toUpperCase()));
+    const remaining = availability.seats.filter((seat) => !rejected.has(seat.seatId.toUpperCase()));
+    const nextPick = selectOptimalSeats({
+      seats: remaining,
+      pricing: show?.pricing ?? [],
+      count: task.seatCount,
+      category: task.category,
+      zone: task.zone,
+      fallbackToAnyCategory: task.fallbackToAnyCategory,
+      allowNonContiguous: task.allowNonContiguous,
+      allowSplitWithConfirm: true,
     });
 
-    if (!switched.ok || !switched.checkoutUrl) {
-      return reply.code(400).send({
-        error: 'Switch to SSLCommerz failed',
-        detail: switched.error ?? 'Could not switch payment channel.',
-        code: 'SWITCH_FAILED',
+    if (!nextPick) {
+      const releasedTask: BookingTask = {
+        ...task,
+        status: 'cancelled',
+        statusReason: `Released ${oldHandoff.seatIds.join(', ')}, but no other matching seats were open.`,
+        handoff: undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      db.saveTask(releasedTask);
+      events.broadcast('task_updated', releasedTask);
+      return reply.code(409).send({
+        error: 'No other matching seats available',
+        detail: `Released ${oldHandoff.seatIds.join(', ')}, but no alternative ${task.seatCount}-seat cluster is currently open.`,
+        code: 'NO_ALTERNATIVE_SEATS',
       });
     }
 
-    const nextHandoff = {
-      ...h,
-      channel: 'sslcommerz' as const,
-      txnId: switched.txnId ?? h.txnId,
-      url: switched.checkoutUrl,
+    // 3. Lock & extend the new seats
+    const newTicketId = randomUUID();
+    const lockRes = await lockSeats({
+      showId: oldHandoff.showId,
+      seatIds: nextPick.seatIds,
+      accessToken: session.accessToken,
+      affinityCookie,
+      ticketId: newTicketId,
+    });
+    const extendRes = await extendLock({
+      showId: oldHandoff.showId,
+      ticketId: lockRes.ticketId,
+      seatIds: lockRes.seatsLocked,
+      accessToken: session.accessToken,
+      affinityCookie,
+    });
+    const newSeats = extendRes.seatsExtended;
+    const totalPaisa = nextPick.totalPaisa || oldHandoff.amountPaisa || 0;
+
+    const nextHandoff: PaymentHandoff = {
+      ...oldHandoff,
+      ticketId: lockRes.ticketId,
+      txnId: undefined,
+      url: 'https://starcineplex.com/checkout?lang=en',
       qrPayload: undefined,
       qrDataUrl: undefined,
-      status: 'Pending',
+      amountPaisa: totalPaisa,
+      expiresAt: extendRes.extendedUntil,
+      status: 'Held',
+      seatIds: newSeats,
     };
+
+    if (activeCookie.trim()) {
+      const checkout = await initiateCheckoutPayment({
+        kcSessionCookie: activeCookie,
+        showId: oldHandoff.showId,
+        seatIds: newSeats,
+        lockTicketId: lockRes.ticketId,
+        psp: task.paymentMethod,
+        phone: task.phone || '01700000000',
+        shownTotalPaisa: totalPaisa,
+      });
+      if (checkout.ok && checkout.checkoutUrl) {
+        nextHandoff.txnId = checkout.txnId;
+        nextHandoff.url = checkout.checkoutUrl;
+        if (task.paymentMethod === 'sslcommerz-banglaqr' && checkout.txnId) {
+          const qrRes = await fetchBanglaQrPayload({
+            txnId: checkout.txnId,
+            accessToken: session.accessToken,
+          }).catch(() => ({} as { qrPayload?: string; amountPaisa?: number; payByUtc?: string; status?: string }));
+          if (qrRes.qrPayload) {
+            nextHandoff.qrPayload = qrRes.qrPayload;
+            nextHandoff.amountPaisa = qrRes.amountPaisa ?? totalPaisa;
+            nextHandoff.expiresAt = qrRes.payByUtc ?? extendRes.extendedUntil;
+            nextHandoff.status = qrRes.status ?? 'Pending';
+            nextHandoff.qrDataUrl = await QRCode.toDataURL(qrRes.qrPayload, {
+              width: 280,
+              margin: 2,
+              color: { dark: '#09090b', light: '#ffffff' },
+            });
+          }
+        }
+      }
+    }
+
     const updated: BookingTask = {
       ...task,
-      paymentMethod: 'sslcommerz',
-      statusReason: 'Switched Bangla QR → SSLCommerz Card Link (hold kept)!',
+      status: 'held',
+      statusReason: `Re-locked next best seats (${newSeats.join(', ')}) — ready for payment!`,
       handoff: nextHandoff,
       updatedAt: new Date().toISOString(),
     };
@@ -749,23 +1045,25 @@ async function main(): Promise<void> {
       id: randomUUID(),
       taskId: task.id,
       level: 'success',
-      action: 'SWITCHED_TO_CARD',
-      message: `Switched Bangla QR to SSLCommerz link while keeping seat hold (${h.seatIds.join(', ')}).`,
+      action: 'RELOCKED_NEXT_BEST',
+      message: `Released ${oldHandoff.seatIds.join(', ')} and locked next best seats (${newSeats.join(', ')}).`,
       createdAt: new Date().toISOString(),
     });
     events.broadcast('audit_log', logEntry);
 
     const taskPageUrl = `${APP_PUBLIC_URL}/tasks/${updated.id}`;
     if (s.telegramBotToken.trim() && s.telegramChatId.trim()) {
-      await sendTelegramMessage(
-        s.telegramBotToken,
-        s.telegramChatId,
-        `💳 <b>Switched to SSLCommerz Link (Hold Kept!)</b>\n• Task: <b>${updated.label}</b>\n• Seats: <b>${h.seatIds.join(', ')}</b>\n• Payment Link: ${nextHandoff.url}\n• Task Page: ${taskPageUrl}`,
-        [
-          { label: 'Pay Now (SSLCommerz)', url: nextHandoff.url },
-          { label: 'Open Task Page', url: taskPageUrl },
-        ]
-      );
+      const cap =
+        `🔄 <b>Re-Locked Next Best Seats!</b>\n• Task: <b>${updated.label}</b>\n• New Seats: <b>${newSeats.join(', ')}</b>\n• Total: <b>${formatBdt(nextHandoff.amountPaisa ?? totalPaisa)}</b>\n• Payment Link: ${nextHandoff.url}\n• Task Page: ${taskPageUrl}`;
+      const btns = [
+        { label: 'Pay Now', url: nextHandoff.url },
+        { label: 'Open Task Page', url: taskPageUrl },
+      ];
+      if (nextHandoff.qrPayload) {
+        await sendTelegramQrPhoto(s.telegramBotToken, s.telegramChatId, nextHandoff.qrPayload, cap, btns);
+      } else {
+        await sendTelegramMessage(s.telegramBotToken, s.telegramChatId, cap, btns);
+      }
     }
 
     return { task: updated };

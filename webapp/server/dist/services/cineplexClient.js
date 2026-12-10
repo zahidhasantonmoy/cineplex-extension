@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { API_BASE, SITE_BASE, STAR_CINEPLEX_ORG_ID, } from '../core/types.js';
 import { isValidUuid } from '../core/validators.js';
 const FALLBACK_PAYMENT_ACTION_HASH = '40b4ce00c5abe1cc8267719b6037dc504023f51e88';
+let serverClockOffsetMs = 0;
+export function getServerNowMs() {
+    return Date.now() + serverClockOffsetMs;
+}
 export class CineplexApiError extends Error {
     status;
     constructor(message, status) {
@@ -63,6 +67,17 @@ function extractSetCookie(res, name) {
     }
     return undefined;
 }
+let kiCholeOffsetMs = 0;
+let kiCholeClockSynced = false;
+export function getKiCholeClock() {
+    const now = Date.now();
+    return {
+        serverNowMs: now,
+        kiCholeNowMs: now + kiCholeOffsetMs,
+        offsetMs: kiCholeOffsetMs,
+        synced: kiCholeClockSynced,
+    };
+}
 async function fetchJson(url, init) {
     const method = (init?.method ?? 'GET').toUpperCase();
     const maxAttempts = init?.retries ?? (method === 'GET' ? 3 : 1);
@@ -72,6 +87,7 @@ async function fetchJson(url, init) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
+            const reqStart = Date.now();
             const res = await fetch(url, {
                 ...init,
                 headers: {
@@ -82,6 +98,17 @@ async function fetchJson(url, init) {
                 },
                 signal: controller.signal,
             });
+            const reqEnd = Date.now();
+            const dateHdr = res.headers.get('date');
+            if (dateHdr) {
+                const srvMs = Date.parse(dateHdr);
+                if (!Number.isNaN(srvMs)) {
+                    const offset = Math.round(srvMs - (reqStart + reqEnd) / 2);
+                    serverClockOffsetMs = offset;
+                    kiCholeOffsetMs = offset;
+                    kiCholeClockSynced = true;
+                }
+            }
             const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
             if (!res.ok) {
                 const text = await res.text().catch(() => '');

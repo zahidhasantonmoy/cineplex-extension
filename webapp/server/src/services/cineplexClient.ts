@@ -16,6 +16,12 @@ import { isValidUuid } from '../core/validators.js';
 
 const FALLBACK_PAYMENT_ACTION_HASH = '40b4ce00c5abe1cc8267719b6037dc504023f51e88';
 
+let serverClockOffsetMs = 0;
+
+export function getServerNowMs(): number {
+  return Date.now() + serverClockOffsetMs;
+}
+
 export class CineplexApiError extends Error {
   constructor(
     message: string,
@@ -79,6 +85,24 @@ function extractSetCookie(res: Response, name: string): string | undefined {
   return undefined;
 }
 
+let kiCholeOffsetMs = 0;
+let kiCholeClockSynced = false;
+
+export function getKiCholeClock(): {
+  serverNowMs: number;
+  kiCholeNowMs: number;
+  offsetMs: number;
+  synced: boolean;
+} {
+  const now = Date.now();
+  return {
+    serverNowMs: now,
+    kiCholeNowMs: now + kiCholeOffsetMs,
+    offsetMs: kiCholeOffsetMs,
+    synced: kiCholeClockSynced,
+  };
+}
+
 async function fetchJson<T>(
   url: string,
   init?: RequestInit & { timeoutMs?: number; retries?: number }
@@ -92,6 +116,7 @@ async function fetchJson<T>(
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
+      const reqStart = Date.now();
       const res = await fetch(url, {
         ...init,
         headers: {
@@ -102,6 +127,17 @@ async function fetchJson<T>(
         },
         signal: controller.signal,
       });
+      const reqEnd = Date.now();
+      const dateHdr = res.headers.get('date');
+      if (dateHdr) {
+        const srvMs = Date.parse(dateHdr);
+        if (!Number.isNaN(srvMs)) {
+          const offset = Math.round(srvMs - (reqStart + reqEnd) / 2);
+          serverClockOffsetMs = offset;
+          kiCholeOffsetMs = offset;
+          kiCholeClockSynced = true;
+        }
+      }
       const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
       if (!res.ok) {
         const text = await res.text().catch(() => '');

@@ -32,10 +32,16 @@ export function resolveKeywordMovieIds(
   movies: { id: string; title?: { en?: string; bn?: string } }[],
   keyword?: string
 ): string[] {
-  const kw = (keyword ?? '').trim().toLowerCase();
-  if (!kw) return [];
+  const terms = (keyword ?? '')
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  if (terms.length === 0) return [];
   return movies
-    .filter((m) => `${m.title?.en ?? ''} ${m.title?.bn ?? ''}`.toLowerCase().includes(kw))
+    .filter((m) => {
+      const title = `${m.title?.en ?? ''} ${m.title?.bn ?? ''}`.toLowerCase();
+      return terms.some((term) => title.includes(term));
+    })
     .map((m) => m.id);
 }
 
@@ -83,20 +89,22 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
   } = options;
 
   const preferredDate = dateMode === 'exact' ? rawPreferredDate : undefined;
+  const hasHallFilter = Boolean(hallFilter && hallFilter.trim());
 
   const passesBase = (s: Showtime) =>
-    matchesHall(s.hallId, hallFilter) &&
     isShowBookable(s, now) &&
     s.availableSeats >= Math.max(1, minSeats) &&
-    (dateMode !== 'weekend' || isWeekendDate(s.date));
+    (dateMode !== 'weekend' || isWeekendDate(s.date)) &&
+    (cascadeFallback || matchesHall(s.hallId, hallFilter));
 
   const sortShows = (a: Showtime, b: Showtime) =>
     formatRank(a.format, formatPriority) - formatRank(b.format, formatPriority) ||
     `${a.date}T${a.time}`.localeCompare(`${b.date}T${b.time}`);
 
-  let bookableForMovie = shows
-    .filter((s) => (!movieId || s.movieId === movieId) && passesBase(s))
-    .sort(sortShows);
+  // Safe unlisted-movie handling: when movieId is empty (''), ONLY match keywordMovieIds
+  let bookableForMovie = movieId
+    ? shows.filter((s) => s.movieId === movieId && passesBase(s)).sort(sortShows)
+    : [];
 
   if (bookableForMovie.length === 0 && keywordMovieIds.length > 0) {
     bookableForMovie = shows
@@ -121,11 +129,13 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
     ? bookableForMovie.filter((s) => s.venueId === primaryVenueId)
     : bookableForMovie;
 
+  // Tier 1: Primary branch + preferred date + preferred time + preferred format + preferred hall
   const tier1 = primaryShows.find(
     (s) =>
       (!preferredDate || s.date === preferredDate) &&
       matchesTimeWindow(s.time, preferredTimeWindow, preferredTimeRangeStart, preferredTimeRangeEnd) &&
-      matchesFormat(s.format, preferredFormat)
+      matchesFormat(s.format, preferredFormat) &&
+      matchesHall(s.hallId, hallFilter)
   );
   if (tier1) {
     return {
@@ -137,9 +147,25 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
 
   if (!cascadeFallback) return null;
 
+  // Tier 2: Primary branch fallback (preferred slot in any hall -> preferred format -> any open show)
   if (primaryShows.length > 0) {
     const fallbackPrimary =
-      primaryShows.find((s) => matchesFormat(s.format, preferredFormat)) ?? primaryShows[0];
+      (hasHallFilter
+        ? primaryShows.find(
+            (s) =>
+              (!preferredDate || s.date === preferredDate) &&
+              matchesTimeWindow(
+                s.time,
+                preferredTimeWindow,
+                preferredTimeRangeStart,
+                preferredTimeRangeEnd
+              ) &&
+              matchesFormat(s.format, preferredFormat)
+          )
+        : undefined) ??
+      primaryShows.find((s) => matchesFormat(s.format, preferredFormat)) ??
+      primaryShows[0];
+
     return {
       show: fallbackPrimary,
       tier: 'tier2-primary-any-time',
@@ -147,12 +173,25 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
     };
   }
 
+  // Tier 4: Backup branches in user-selected order (preferred hall & slot first, then any open)
   for (const backupId of backupVenueIds) {
     if (!backupId || backupId === primaryVenueId) continue;
     const backupShows = bookableForMovie.filter((s) => s.venueId === backupId);
     if (backupShows.length === 0) continue;
 
     const preferredBackup =
+      backupShows.find(
+        (s) =>
+          (!preferredDate || s.date === preferredDate) &&
+          matchesTimeWindow(
+            s.time,
+            preferredTimeWindow,
+            preferredTimeRangeStart,
+            preferredTimeRangeEnd
+          ) &&
+          matchesFormat(s.format, preferredFormat) &&
+          matchesHall(s.hallId, hallFilter)
+      ) ??
       backupShows.find(
         (s) =>
           (!preferredDate || s.date === preferredDate) &&

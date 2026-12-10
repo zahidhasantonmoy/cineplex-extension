@@ -71,6 +71,36 @@ export function useSettings(onError?: (err: AppErrorEvent) => void) {
     [reportErr]
   );
 
+  const saveBackupSession = useCallback(
+    async (payload: { backupKcSessionCookie?: string; clearBackupAuth?: boolean }) => {
+      setSavingAuth(true);
+      setMessage(null);
+      try {
+        const updated = await apiFetch<AppSettings>('/api/auth/backup-session', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        setSettings(updated);
+        const ok = Boolean(updated.backupAuth?.authenticated);
+        setMessage({
+          type: payload.clearBackupAuth || ok ? 'ok' : 'err',
+          text: payload.clearBackupAuth
+            ? 'Backup failover account cleared.'
+            : ok
+              ? `Backup failover account verified (${updated.backupAuth?.user?.email ?? 'active'})`
+              : updated.backupAuth?.error ?? 'Backup account not authenticated',
+        });
+        return updated;
+      } catch (err) {
+        reportErr('backup-auth', err);
+        return null;
+      } finally {
+        setSavingAuth(false);
+      }
+    },
+    [reportErr]
+  );
+
   const saveDefaults = useCallback(
     async (payload: Partial<DefaultBookingPreferences>) => {
       setSavingDefaults(true);
@@ -135,6 +165,7 @@ export function useSettings(onError?: (err: AppErrorEvent) => void) {
     message,
     refresh,
     saveSessionToken,
+    saveBackupSession,
     startBrowserLogin,
     saveDefaults,
     testTelegram,

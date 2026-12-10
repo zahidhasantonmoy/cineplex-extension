@@ -10,11 +10,13 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
-import type { BookingTask, PaymentHandoff, TaskStatus } from '@/shared/types';
+import type { BookingTask, Hall, PaymentHandoff, TaskStatus, Venue } from '@/shared/types';
 import { formatBdt, formatShowTime12h } from '@/shared/utils/formatters';
 
 interface TasksPanelProps {
   tasks: BookingTask[];
+  venues?: Venue[];
+  halls?: Hall[];
   onRunNow: (id: string) => Promise<unknown>;
   onToggleStatus: (id: string, next: 'paused' | 'scheduled') => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
@@ -49,6 +51,8 @@ function formatShortCountdown(ms: number): string {
 
 export function TasksPanel({
   tasks,
+  venues = [],
+  halls = [],
   onRunNow,
   onToggleStatus,
   onDelete,
@@ -204,6 +208,33 @@ export function TasksPanel({
                       {task.seatCount} seat(s) ({task.zone})
                       {task.maxTotalPaisa > 0 ? ` · Max ${formatBdt(task.maxTotalPaisa)}` : ''}
                     </p>
+                    {(task.venueId || task.hallFilter || task.titleKeyword || task.backupVenueIds.length > 0) && (
+                      <div className="mt-1 flex flex-wrap gap-1 font-mono text-[10px]">
+                        {task.venueId && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-300">
+                            Branch: {venues.find((v) => v.id === task.venueId)?.shortCode ?? task.venueId.slice(0, 6)}
+                          </span>
+                        )}
+                        {task.hallFilter && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-amber-300">
+                            Hall: {halls.find((h) => h.id === task.hallFilter)?.name?.en ?? task.hallFilter}
+                          </span>
+                        )}
+                        {task.backupVenueIds.length > 0 && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-sky-300">
+                            Backup:{' '}
+                            {task.backupVenueIds
+                              .map((id) => venues.find((v) => v.id === id)?.shortCode ?? id.slice(0, 6))
+                              .join(', ')}
+                          </span>
+                        )}
+                        {task.titleKeyword && (
+                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-emerald-300">
+                            Keyword: {task.titleKeyword}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     {task.statusReason && (
                       <p className="mt-1 text-[11px] text-amber-300/90">{task.statusReason}</p>

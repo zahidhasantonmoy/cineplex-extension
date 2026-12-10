@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { RefreshCw } from 'lucide-react';
 import type {
   Seat,
   SeatMapAisleLayout,
@@ -12,13 +13,26 @@ interface MiniSeatMapProps {
   seats: Seat[];
   loading?: boolean;
   selectedSeatIds: string[];
+  secondarySeatIds?: string[];
+  activeChoiceTab?: 'primary' | 'secondary';
+  onChangeChoiceTab?: (tab: 'primary' | 'secondary') => void;
+  seatCount?: number;
   onToggleSeat: (seatId: string) => void;
+  onRefresh?: () => void;
+  hasBackupAccount?: boolean;
+  useBackupDualFire?: boolean;
+  onToggleBackupDualFire?: (checked: boolean) => void;
+  backupFireDelayMs?: number;
+  onChangeBackupFireDelayMs?: (ms: number) => void;
+  onOpenSettings?: () => void;
   orientation?: SeatMapOrientation;
   aisleLayout?: SeatMapAisleLayout;
   sectionBands?: SeatSectionBand[];
   pricing?: ShowPricing[];
   hallTier?: string;
   activeCategory?: string;
+  isBlueprintMode?: boolean;
+  blueprintHallLabel?: string;
 }
 
 function formatCategoryLabel(cat: string): string {
@@ -27,6 +41,26 @@ function formatCategoryLabel(cat: string): string {
     .filter(Boolean)
     .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
     .join(' ');
+}
+
+function getCategorySeatClasses(cat: string): string {
+  const c = cat.trim().toLowerCase();
+  if (c.includes('recliner')) {
+    return 'border border-cyan-400/60 bg-cyan-500/15 text-cyan-200 hover:border-amber-400 hover:bg-cyan-500/30';
+  }
+  if (c.includes('vip') || c.includes('royal') || c.includes('luxe') || c.includes('couple')) {
+    return 'border border-violet-400/60 bg-violet-500/15 text-violet-200 hover:border-amber-400 hover:bg-violet-500/30';
+  }
+  return 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:border-amber-400 hover:bg-emerald-500/30';
+}
+
+function getCategorySwatchClass(cat: string): string {
+  const c = cat.trim().toLowerCase();
+  if (c.includes('recliner')) return 'border-cyan-400/60 bg-cyan-500/25';
+  if (c.includes('vip') || c.includes('royal') || c.includes('luxe') || c.includes('couple')) {
+    return 'border-violet-400/60 bg-violet-500/25';
+  }
+  return 'border-emerald-500/50 bg-emerald-500/25';
 }
 
 function getScreenLabel(hallTier?: string): string {
@@ -42,13 +76,26 @@ export function MiniSeatMap({
   seats,
   loading = false,
   selectedSeatIds,
+  secondarySeatIds = [],
+  activeChoiceTab = 'primary',
+  onChangeChoiceTab,
+  seatCount = 2,
   onToggleSeat,
+  onRefresh,
+  hasBackupAccount = false,
+  useBackupDualFire = false,
+  onToggleBackupDualFire,
+  backupFireDelayMs = 150,
+  onChangeBackupFireDelayMs,
+  onOpenSettings,
   orientation,
   aisleLayout,
   sectionBands,
   pricing,
   hallTier,
   activeCategory = 'any',
+  isBlueprintMode = false,
+  blueprintHallLabel,
 }: MiniSeatMapProps) {
   const { orderedRows, gridColumns, colToTrack, aisleAfterRowsSet } = useMemo(() => {
     if (seats.length === 0) {
@@ -169,21 +216,167 @@ export function MiniSeatMap({
   }
 
   const gridTemplateColumns = gridColumns
-    .map((track) => (track.kind === 'aisle' ? '16px' : 'minmax(26px, 26px)'))
+    .map((track) => (track.kind === 'aisle' ? '10px' : 'minmax(0, 1fr)'))
     .join(' ');
 
   const reverseCols = Boolean(orientation?.reverseColumnOrder);
+  const availCount = seats.filter((s) => s.status === 'Available' && !s.onlineLocked).length;
+  const distinctCategories = Array.from(new Set(seats.map((s) => s.category).filter(Boolean)));
 
   return (
-    <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/85 p-3">
+    <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-950/85 p-3">
+      {isBlueprintMode && (
+        <div
+          data-testid="hall-blueprint-banner"
+          className="rounded-lg border border-sky-500/40 bg-sky-950/35 px-3 py-2 text-[11px] text-sky-200"
+        >
+          <span className="font-bold text-sky-100">
+            Hall Blueprint Preview{blueprintHallLabel ? ` · ${blueprintHallLabel}` : ''}
+          </span>{' '}
+          — No live showtime on this date yet. All physical seats are shown open so you can pre-pick
+          1st &amp; 2nd Choice seats before tickets drop.
+        </div>
+      )}
+
+      {/* 1st Choice / 2nd Choice Tabs + Refresh Button */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onChangeChoiceTab && (
+            <div
+              role="tablist"
+              aria-label="Seat choice priority tabs"
+              className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeChoiceTab === 'primary'}
+                data-testid="seat-tab-primary"
+                onClick={() => onChangeChoiceTab('primary')}
+                className={`rounded-md px-2.5 py-1 text-[10px] font-bold transition ${
+                  activeChoiceTab === 'primary'
+                    ? 'bg-amber-400 text-zinc-950 shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                1st Choice ({selectedSeatIds.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeChoiceTab === 'secondary'}
+                data-testid="seat-tab-secondary"
+                onClick={() => onChangeChoiceTab('secondary')}
+                className={`rounded-md px-2.5 py-1 text-[10px] font-bold transition ${
+                  activeChoiceTab === 'secondary'
+                    ? 'bg-violet-500 text-white shadow-sm'
+                    : 'text-zinc-400 hover:text-zinc-100'
+                }`}
+              >
+                2nd Choice ({secondarySeatIds.length})
+              </button>
+            </div>
+          )}
+
+          <span className="font-mono text-[10px] font-semibold text-emerald-300">
+            {isBlueprintMode ? `Blueprint · ${seats.length} seats` : `${availCount}/${seats.length} open`}
+          </span>
+        </div>
+
+        {onRefresh && (
+          <button
+            type="button"
+            disabled={loading}
+            onClick={onRefresh}
+            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-semibold text-zinc-200 transition hover:border-amber-400 hover:text-amber-300 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+            Refresh Map
+          </button>
+        )}
+      </div>
+
+      {/* Active Selection Summary Strip */}
+      {(selectedSeatIds.length > 0 || secondarySeatIds.length > 0) && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          {selectedSeatIds.length > 0 && (
+            <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 font-mono text-[9px] font-semibold text-amber-200">
+              1st: {selectedSeatIds.join(', ')}
+              {selectedSeatIds.length < seatCount
+                ? ` (+${seatCount - selectedSeatIds.length} auto-fill)`
+                : ''}
+            </span>
+          )}
+          {secondarySeatIds.length > 0 && (
+            <span className="rounded-full border border-violet-400/40 bg-violet-500/20 px-2 py-0.5 font-mono text-[9px] font-semibold text-violet-200">
+              2nd: {secondarySeatIds.join(', ')}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Dual-Account Simultaneous Firing Controls */}
+      {onToggleBackupDualFire && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/90 bg-zinc-900/75 px-2.5 py-2 text-[11px]">
+          <label className="flex cursor-pointer items-center gap-2 text-zinc-200">
+            <input
+              type="checkbox"
+              data-testid="backup-dual-fire-checkbox"
+              checked={useBackupDualFire}
+              onChange={(e) => onToggleBackupDualFire(e.target.checked)}
+              className="accent-violet-400"
+            />
+            <span className="font-medium">
+              Fire 2nd Choice simultaneously with Backup Account
+            </span>
+          </label>
+
+          {useBackupDualFire && onChangeBackupFireDelayMs && (
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="backup-delay-ms-input"
+                className="font-mono text-[10px] text-violet-300"
+              >
+                Delay gap (ms):
+              </label>
+              <input
+                id="backup-delay-ms-input"
+                data-testid="backup-delay-ms-input"
+                type="number"
+                min={0}
+                max={5000}
+                step={50}
+                value={backupFireDelayMs}
+                onChange={(e) =>
+                  onChangeBackupFireDelayMs(
+                    Math.max(0, Math.min(5000, Number(e.target.value) || 0))
+                  )
+                }
+                className="w-20 rounded-md border border-violet-500/45 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-violet-200 outline-none focus:border-violet-400"
+              />
+            </div>
+          )}
+
+          {!hasBackupAccount && (
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="text-[10px] font-semibold text-amber-400 underline underline-offset-2 hover:text-amber-300"
+            >
+              Connect Backup Account in Settings
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Screen Indicator */}
       <div className="mx-auto w-3/4 rounded-full border-t-2 border-amber-400/70 bg-gradient-to-b from-amber-400/15 to-transparent py-1 text-center font-mono text-[9px] font-bold tracking-[0.22em] text-amber-300 uppercase">
         {getScreenLabel(hallTier)}
       </div>
 
-      {/* Exact 1:1 Seat Grid with Section Headers & Physical Aisles */}
-      <div className="max-h-80 overflow-auto pb-1">
-        <div className="inline-block min-w-full space-y-1.5 px-1">
+      {/* Full Non-Scrollable 1:1 Seat Grid (all rows & columns visible at once) */}
+      <div className="w-full overflow-x-auto pb-1">
+        <div className="w-full space-y-1">
           {orderedRows.map(({ row, bandName, category, price, showBandHeader, seats: rowSeats }) => {
             const matchesFilter =
               activeCategory === 'any' ||
@@ -202,23 +395,26 @@ export function MiniSeatMap({
                   </div>
                 )}
 
-                <div className="flex items-center gap-2">
-                  <span className="sticky left-0 z-10 w-5 shrink-0 bg-zinc-950/90 text-right font-mono text-[10px] font-bold text-zinc-400">
+                <div className="flex items-center gap-1.5">
+                  <span className="w-4 shrink-0 text-right font-mono text-[9px] font-bold text-zinc-400">
                     {row}
                   </span>
 
                   <div
                     role="row"
+                    className="min-w-0 flex-1"
                     style={{
                       display: 'grid',
                       gridTemplateColumns,
-                      gap: '3px',
+                      gap: '2px',
                     }}
                   >
                     {rowSeats.map((seat) => {
                       const isCounterOnly = seat.status === 'Available' && seat.onlineLocked;
                       const isAvail = seat.status === 'Available' && !seat.onlineLocked;
-                      const isSelected = selectedSeatIds.includes(seat.seatId);
+                      const isPrimarySelected = selectedSeatIds.includes(seat.seatId);
+                      const isSecondarySelected = secondarySeatIds.includes(seat.seatId);
+                      const isSelected = isPrimarySelected || isSecondarySelected;
                       const width = Math.max(1, seat.width ?? 1);
                       const startCol = reverseCols ? seat.column + width - 1 : seat.column;
                       const trackStart = colToTrack.get(startCol) ?? 1;
@@ -234,18 +430,26 @@ export function MiniSeatMap({
                             gridColumn: `${trackStart} / span ${width}`,
                           }}
                           title={`${seatLabel} · ${formatCategoryLabel(seat.category)} · ${
-                            isCounterOnly ? 'Counter Only' : seat.status
+                            isPrimarySelected
+                              ? '1st Choice'
+                              : isSecondarySelected
+                                ? '2nd Choice'
+                                : isCounterOnly
+                                  ? 'Counter Only'
+                                  : seat.status
                           }`}
-                          className={`h-6 rounded px-0.5 font-mono text-[8.5px] font-bold transition ${
+                          className={`h-5 min-w-0 truncate rounded px-0.5 font-mono text-[7.5px] font-bold transition sm:h-6 sm:text-[8px] ${
                             !matchesFilter && !isSelected ? 'opacity-35' : ''
                           } ${
-                            isSelected
+                            isPrimarySelected
                               ? 'bg-amber-400 text-zinc-950 ring-2 ring-amber-300/70'
-                              : isAvail
-                                ? 'border border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:border-amber-400 hover:bg-emerald-500/30'
-                                : isCounterOnly
-                                  ? 'cursor-not-allowed border border-dashed border-zinc-600 bg-zinc-900/80 text-zinc-500'
-                                  : 'cursor-not-allowed bg-zinc-800/80 text-zinc-600'
+                              : isSecondarySelected
+                                ? 'bg-violet-500 text-white ring-2 ring-violet-300/70'
+                                : isAvail
+                                  ? getCategorySeatClasses(seat.category)
+                                  : isCounterOnly
+                                    ? 'cursor-not-allowed border border-dashed border-zinc-600 bg-zinc-900/80 text-zinc-500'
+                                    : 'cursor-not-allowed bg-zinc-800/80 text-zinc-600'
                           }`}
                         >
                           {seatLabel}
@@ -255,22 +459,28 @@ export function MiniSeatMap({
                   </div>
                 </div>
 
-                {aisleAfterRowsSet.has(row) && <div className="h-2.5" aria-hidden="true" />}
+                {aisleAfterRowsSet.has(row) && <div className="h-2" aria-hidden="true" />}
               </div>
             );
           })}
         </div>
       </div>
 
-      {/* Legend (4 Star Cineplex States) */}
+      {/* Legend (States + Hall Seat Categories) */}
       <div className="flex flex-wrap items-center justify-center gap-3 border-t border-zinc-800/80 pt-2 text-[10px] text-zinc-400">
-        <span className="inline-flex items-center gap-1">
-          <span className="h-2.5 w-2.5 rounded border border-emerald-500/50 bg-emerald-500/25" />
-          Available
-        </span>
+        {distinctCategories.map((cat) => (
+          <span key={cat} className="inline-flex items-center gap-1">
+            <span className={`h-2.5 w-2.5 rounded border ${getCategorySwatchClass(cat)}`} />
+            {formatCategoryLabel(cat)}
+          </span>
+        ))}
         <span className="inline-flex items-center gap-1">
           <span className="h-2.5 w-2.5 rounded bg-amber-400" />
-          Selected
+          1st Choice
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="h-2.5 w-2.5 rounded bg-violet-500" />
+          2nd Choice
         </span>
         <span className="inline-flex items-center gap-1">
           <span className="h-2.5 w-2.5 rounded bg-zinc-800" />

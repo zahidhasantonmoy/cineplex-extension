@@ -22,6 +22,10 @@ interface SettingsPageProps {
     manualAccessToken?: string;
     clearAuth?: boolean;
   }) => Promise<unknown>;
+  onSaveBackupSession?: (payload: {
+    backupKcSessionCookie?: string;
+    clearBackupAuth?: boolean;
+  }) => Promise<unknown>;
   onBrowserLogin?: () => Promise<unknown>;
   onSaveDefaults: (payload: Partial<DefaultBookingPreferences>) => Promise<unknown>;
   onTestTelegram: () => Promise<unknown>;
@@ -35,6 +39,7 @@ export function SettingsPage({
   savingDefaults,
   testingTelegram,
   onSaveSession,
+  onSaveBackupSession,
   onBrowserLogin,
   onSaveDefaults,
   onTestTelegram,
@@ -84,6 +89,7 @@ export function SettingsPage({
           saving={savingAuth}
           startingBrowserLogin={startingBrowserLogin}
           onSave={onSaveSession}
+          onSaveBackup={onSaveBackupSession}
           onBrowserLogin={onBrowserLogin}
         />
         <TelegramConfigCard
