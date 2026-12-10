@@ -1,0 +1,11 @@
+services:
+  cineplex-autobooker:
+    build: .
+    container_name: star-cineplex-autobooker
+    restart: unless-stopped
+    ports:
+      - "4100:4100"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

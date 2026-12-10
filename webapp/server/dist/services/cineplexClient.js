@@ -1,0 +1,403 @@
+import { API_BASE, SITE_BASE, STAR_CINEPLEX_ORG_ID, } from '../core/types.js';
+import { isValidUuid } from '../core/validators.js';
+const FALLBACK_PAYMENT_ACTION_HASH = '400b778dca3988ccce65332d7d27710d41b04e6900';
+export class CineplexApiError extends Error {
+    status;
+    constructor(message, status) {
+        super(message);
+        this.status = status;
+        this.name = 'CineplexApiError';
+    }
+}
+export function normalizeKcCookieValue(raw) {
+    const trimmed = raw.trim();
+    if (!trimmed)
+        return '';
+    const match = /__Host-kc_session=([^;\s]+)/i.exec(trimmed);
+    if (match)
+        return match[1];
+    return trimmed.replace(/^Bearer\s+/i, '');
+}
+export function normalizeBearerToken(raw) {
+    return raw.trim().replace(/^Bearer\s+/i, '');
+}
+function decodeJwtExp(token) {
+    try {
+        const parts = token.split('.');
+        if (parts.length !== 3)
+            return null;
+        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        return typeof payload.exp === 'number' ? payload.exp * 1000 : null;
+    }
+    catch {
+        return null;
+    }
+}
+function unwrapArray(data) {
+    if (Array.isArray(data))
+        return data;
+    if (data && typeof data === 'object') {
+        const obj = data;
+        for (const key of ['items', 'data', 'venues', 'movies', 'shows']) {
+            if (Array.isArray(obj[key])) {
+                return obj[key];
+            }
+        }
+    }
+    return [];
+}
+function extractSetCookie(res, name) {
+    const anyHeaders = res.headers;
+    const cookies = anyHeaders.getSetCookie ? anyHeaders.getSetCookie() : [];
+    for (const c of cookies) {
+        const m = new RegExp(`${name}=([^;]+)`, 'i').exec(c);
+        if (m)
+            return `${name}=${m[1]}`;
+    }
+    const single = res.headers.get('set-cookie');
+    if (single) {
+        const m = new RegExp(`${name}=([^;]+)`, 'i').exec(single);
+        if (m)
+            return `${name}=${m[1]}`;
+    }
+    return undefined;
+}
+async function fetchJson(url, init) {
+    const timeoutMs = init?.timeoutMs ?? 12_000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const res = await fetch(url, {
+            ...init,
+            headers: {
+                Accept: 'application/json',
+                Origin: SITE_BASE,
+                Referer: `${SITE_BASE}/`,
+                ...(init?.headers ?? {}),
+            },
+            signal: controller.signal,
+        });
+        const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
+        if (!res.ok) {
+            const text = await res.text().catch(() => '');
+            throw new CineplexApiError(`API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`, res.status);
+        }
+        const data = (await res.json());
+        return { data, affinityCookie };
+    }
+    finally {
+        clearTimeout(timer);
+    }
+}
+export async function fetchVenues() {
+    const { data } = await fetchJson(`${API_BASE}/catalog/api/venues`);
+    return unwrapArray(data)
+        .filter((v) => v && v.isActive !== false)
+        .sort((a, b) => (a.name?.en ?? '').localeCompare(b.name?.en ?? ''));
+}
+export async function fetchHalls() {
+    const { data } = await fetchJson(`${API_BASE}/catalog/api/halls`);
+    return unwrapArray(data).sort((a, b) => (a.name?.en ?? '').localeCompare(b.name?.en ?? '', undefined, { numeric: true }));
+}
+export async function fetchActiveMovies() {
+    const [activeRes, upcomingRes] = await Promise.all([
+        fetchJson(`${API_BASE}/catalog/api/movies?listing=active&orgId=${STAR_CINEPLEX_ORG_ID}`)
+            .then((r) => r.data)
+            .catch(() => []),
+        fetchJson(`${API_BASE}/catalog/api/movies?listing=upcoming&orgId=${STAR_CINEPLEX_ORG_ID}`)
+            .then((r) => r.data)
+            .catch(() => []),
+    ]);
+    const byId = new Map();
+    for (const m of [...unwrapArray(upcomingRes), ...unwrapArray(activeRes)]) {
+        if (m?.id)
+            byId.set(m.id, m);
+    }
+    return Array.from(byId.values()).sort((a, b) => {
+        const aUp = Boolean(a.isUpcoming && !a.isNowShowing);
+        const bUp = Boolean(b.isUpcoming && !b.isNowShowing);
+        if (aUp !== bUp)
+            return aUp ? 1 : -1;
+        return (a.title?.en ?? '').localeCompare(b.title?.en ?? '');
+    });
+}
+export async function fetchShows(params) {
+    const search = new URLSearchParams();
+    if (params?.movieId && isValidUuid(params.movieId)) {
+        search.set('movieId', params.movieId);
+    }
+    if (params?.venueId && isValidUuid(params.venueId)) {
+        search.set('venueId', params.venueId);
+    }
+    const qs = search.toString();
+    const { data } = await fetchJson(`${API_BASE}/inventory/api/shows${qs ? `?${qs}` : ''}`);
+    return unwrapArray(data);
+}
+export async function fetchShowAvailability(showId) {
+    if (!isValidUuid(showId)) {
+        throw new CineplexApiError('Invalid showId UUID', 400);
+    }
+    const { data, affinityCookie } = await fetchJson(`${API_BASE}/inventory/api/shows/${showId}/availability`);
+    return { availability: data, affinityCookie };
+}
+export async function verifyAndExchangeSession(params) {
+    const nowIso = new Date().toISOString();
+    const cookieVal = normalizeKcCookieValue(params.kcSessionCookie ?? '');
+    if (cookieVal) {
+        const cookieHeader = `__Host-kc_session=${cookieVal}; kc_hint=1`;
+        const fetchToken = () => fetch(`${SITE_BASE}/api/auth/token`, {
+            method: 'GET',
+            headers: {
+                Accept: 'application/json',
+                Cookie: cookieHeader,
+                Origin: SITE_BASE,
+                Referer: `${SITE_BASE}/`,
+            },
+        });
+        try {
+            const [tokenInit, meRes] = await Promise.all([
+                fetchToken(),
+                fetch(`${SITE_BASE}/api/auth/me`, {
+                    method: 'GET',
+                    headers: {
+                        Accept: 'application/json',
+                        Cookie: cookieHeader,
+                        Origin: SITE_BASE,
+                        Referer: `${SITE_BASE}/`,
+                    },
+                }).catch(() => null),
+            ]);
+            let tokenRes = tokenInit;
+            if (tokenRes.status === 401) {
+                const refreshRes = await fetch(`${SITE_BASE}/api/auth/refresh`, {
+                    method: 'POST',
+                    headers: {
+                        Cookie: cookieHeader,
+                        Origin: SITE_BASE,
+                        Referer: `${SITE_BASE}/`,
+                    },
+                }).catch(() => null);
+                if (refreshRes?.ok) {
+                    tokenRes = await fetchToken();
+                }
+            }
+            if (tokenRes.ok) {
+                const tokenJson = (await tokenRes.json());
+                if (tokenJson.accessToken) {
+                    let user;
+                    if (meRes?.ok) {
+                        const meJson = (await meRes.json().catch(() => ({})));
+                        user = meJson.user;
+                    }
+                    const expMs = decodeJwtExp(tokenJson.accessToken);
+                    return {
+                        accessToken: tokenJson.accessToken,
+                        authState: {
+                            authenticated: true,
+                            mode: 'cookie',
+                            user,
+                            tokenExpiresAt: expMs ? new Date(expMs).toISOString() : undefined,
+                            lastCheckedAt: nowIso,
+                        },
+                    };
+                }
+            }
+            return {
+                authState: {
+                    authenticated: false,
+                    mode: 'cookie',
+                    lastCheckedAt: nowIso,
+                    error: `Session cookie rejected (HTTP ${tokenRes.status}). Paste a fresh __Host-kc_session cookie.`,
+                },
+            };
+        }
+        catch (err) {
+            return {
+                authState: {
+                    authenticated: false,
+                    mode: 'cookie',
+                    lastCheckedAt: nowIso,
+                    error: err instanceof Error ? err.message : 'Failed to verify session cookie',
+                },
+            };
+        }
+    }
+    const bearer = normalizeBearerToken(params.manualAccessToken ?? '');
+    if (bearer) {
+        const expMs = decodeJwtExp(bearer);
+        if (expMs && Date.now() >= expMs - 10_000) {
+            return {
+                authState: {
+                    authenticated: false,
+                    mode: 'bearer',
+                    tokenExpiresAt: new Date(expMs).toISOString(),
+                    lastCheckedAt: nowIso,
+                    error: 'Bearer accessToken has expired. Paste a fresh token or __Host-kc_session cookie.',
+                },
+            };
+        }
+        return {
+            accessToken: bearer,
+            authState: {
+                authenticated: true,
+                mode: 'bearer',
+                tokenExpiresAt: expMs ? new Date(expMs).toISOString() : undefined,
+                lastCheckedAt: nowIso,
+            },
+        };
+    }
+    return {
+        authState: {
+            authenticated: false,
+            mode: 'none',
+            lastCheckedAt: nowIso,
+            error: 'No session cookie or access token configured.',
+        },
+    };
+}
+export async function lockSeats(params) {
+    const headers = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${params.accessToken}`,
+    };
+    if (params.affinityCookie) {
+        headers.Cookie = params.affinityCookie;
+    }
+    const { data } = await fetchJson(`${API_BASE}/inventory/api/shows/${params.showId}/lock-seats`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+            seatIds: params.seatIds,
+            lockType: 'online',
+            mode: 'replace',
+        }),
+    });
+    return {
+        ticketId: data.ticketId,
+        bookingId: data.bookingId ?? data.ticketId,
+        expiresAt: data.expiresAt,
+        seatsLocked: data.seatsLocked ?? params.seatIds,
+    };
+}
+async function discoverCheckoutActionHash(cookieHeader) {
+    try {
+        const htmlRes = await fetch(`${SITE_BASE}/checkout?lang=en`, {
+            headers: { Cookie: cookieHeader, Accept: 'text/html' },
+        });
+        if (!htmlRes.ok)
+            return FALLBACK_PAYMENT_ACTION_HASH;
+        const html = await htmlRes.text();
+        const inlineMatch = /400[a-f0-9]{37}/.exec(html);
+        if (inlineMatch)
+            return inlineMatch[0];
+        const scriptUrls = Array.from(html.matchAll(/src="(\/_next\/static\/chunks\/[^"]+\.js)"/g)).map((m) => `${SITE_BASE}${m[1]}`);
+        for (const scriptUrl of scriptUrls.slice(0, 12)) {
+            const jsText = await fetch(scriptUrl)
+                .then((r) => (r.ok ? r.text() : ''))
+                .catch(() => '');
+            if (jsText.includes('sslcommerz-banglaqr') || jsText.includes('lockTicketId')) {
+                const hashMatch = /([0-9a-f]{40,42})/.exec(jsText.slice(Math.max(0, jsText.indexOf('lockTicketId') - 400), jsText.indexOf('lockTicketId') + 400));
+                if (hashMatch)
+                    return hashMatch[1];
+            }
+        }
+    }
+    catch {
+        // fallback below
+    }
+    return FALLBACK_PAYMENT_ACTION_HASH;
+}
+export async function initiateCheckoutPayment(params) {
+    const cookieVal = normalizeKcCookieValue(params.kcSessionCookie);
+    if (!cookieVal) {
+        return {
+            ok: false,
+            error: 'Checkout Server Action requires __Host-kc_session cookie. Seats are locked; paste cookie to auto-checkout.',
+        };
+    }
+    const cookieHeader = `__Host-kc_session=${cookieVal}; kc_hint=1`;
+    let termsVersion = 2;
+    try {
+        const termsRes = await fetchJson(`${API_BASE}/cms/api/checkout-terms/${STAR_CINEPLEX_ORG_ID}`);
+        if (typeof termsRes.data?.version === 'number') {
+            termsVersion = termsRes.data.version;
+        }
+    }
+    catch {
+        // default version 2
+    }
+    const actionHash = await discoverCheckoutActionHash(cookieHeader);
+    const res = await fetch(`${SITE_BASE}/checkout?lang=en`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'text/plain;charset=UTF-8',
+            Accept: 'text/x-component',
+            Cookie: cookieHeader,
+            Origin: SITE_BASE,
+            Referer: `${SITE_BASE}/checkout?lang=en`,
+            'next-action': actionHash,
+        },
+        body: JSON.stringify([
+            {
+                showId: params.showId,
+                seatIds: params.seatIds,
+                lockTicketId: params.lockTicketId,
+                psp: params.psp,
+                termsAccepted: true,
+                termsVersion,
+                typedPhone: params.phone,
+                shownTotalPaisa: params.shownTotalPaisa,
+                lang: 'en',
+                food: [],
+            },
+        ]),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+        return { ok: false, error: `Checkout HTTP ${res.status}: ${text.slice(0, 140)}` };
+    }
+    // Parse RSC stream lines for JSON containing txnId / checkoutUrl / error
+    for (const line of text.split('\n')) {
+        const colonIdx = line.indexOf(':');
+        const jsonCandidate = colonIdx >= 0 ? line.slice(colonIdx + 1).trim() : line.trim();
+        if (!jsonCandidate.startsWith('{'))
+            continue;
+        try {
+            const parsed = JSON.parse(jsonCandidate);
+            if (parsed.txnId || parsed.checkoutUrl) {
+                return {
+                    ok: true,
+                    txnId: parsed.txnId,
+                    checkoutUrl: parsed.checkoutUrl,
+                };
+            }
+            if (parsed.ok === false || parsed.error || parsed.code) {
+                return { ok: false, error: parsed.error ?? parsed.code ?? 'Checkout rejected' };
+            }
+        }
+        catch {
+            // ignore non-json RSC lines
+        }
+    }
+    return { ok: false, error: 'Could not parse checkout response from Star Cineplex.' };
+}
+export async function fetchBanglaQrPayload(params) {
+    const attempts = params.attempts ?? 4;
+    for (let i = 0; i < attempts; i++) {
+        const { data } = await fetchJson(`${API_BASE}/ticketing/api/payments/banglaqr/${params.txnId}`, {
+            headers: {
+                Authorization: `Bearer ${params.accessToken}`,
+            },
+        });
+        if (data.qrPayload) {
+            return {
+                qrPayload: data.qrPayload,
+                amountPaisa: data.amountPaisa,
+                payByUtc: data.payByUtc,
+                status: data.status,
+            };
+        }
+        await new Promise((r) => setTimeout(r, Math.min(3000, data.pollAfterMs ?? 1500)));
+    }
+    return {};
+}
