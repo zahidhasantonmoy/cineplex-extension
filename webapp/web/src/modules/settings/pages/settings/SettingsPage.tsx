@@ -7,6 +7,7 @@ import type {
   SeatZone,
   Venue,
 } from '@/shared/types';
+import { ObscuraCard } from '../../components/ObscuraCard';
 import { SessionTokenCard } from '../../components/SessionTokenCard';
 import { TelegramConfigCard } from '../../components/TelegramConfigCard';
 
@@ -97,6 +98,7 @@ export function SettingsPage({
           testing={testingTelegram}
           onTest={onTestTelegram}
         />
+        <ObscuraCard />
       </div>
 
       <section className="space-y-3 rounded-2xl border border-zinc-800/80 bg-zinc-900/75 p-4">

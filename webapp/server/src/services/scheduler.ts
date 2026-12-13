@@ -14,6 +14,7 @@ import {
   fetchBanglaQrPayload,
   fetchPaymentStatus,
   fetchShowAvailability,
+  fetchShowHoldPolicy,
   fetchShows,
   fetchVenues,
   getKiCholeClock,
@@ -25,6 +26,7 @@ import {
   warmCheckoutActionHash,
 } from './cineplexClient.js';
 import type { EventsHub } from './eventsHub.js';
+import type { ObscuraManager } from './obscuraManager.js';
 import { sendTelegramMessage, sendTelegramQrPhoto } from './telegram.js';
 
 function isTurnstileBlockError(err: unknown): boolean {
@@ -67,7 +69,8 @@ export class TaskScheduler {
     private readonly db: AppDatabase,
     private readonly events: EventsHub,
     private readonly intervalMs = 5_000,
-    private readonly appPublicUrl = (process.env.APP_PUBLIC_URL?.trim() || 'http://localhost:4100').replace(/\/+$/, '')
+    private readonly appPublicUrl = (process.env.APP_PUBLIC_URL?.trim() || 'http://localhost:4100').replace(/\/+$/, ''),
+    private readonly obscura: ObscuraManager | null = null
   ) {}
 
   private getTaskPageUrl(taskId: string): string {
@@ -232,6 +235,13 @@ export class TaskScheduler {
               settings.kcSessionCookie.trim()
                 ? warmCheckoutActionHash(settings.kcSessionCookie)
                 : Promise.resolve(),
+              // Obscura: refresh CF clearance in the browser context + sync cookies into direct HTTP
+              this.obscura?.isEnabled()
+                ? (async () => {
+                    await this.obscura!.warmClearance();
+                    await this.obscura!.syncCookiesIntoSettings();
+                  })().catch(() => undefined)
+                : Promise.resolve(undefined),
             ]);
             this.prewarmedCache = {
               at: Date.now(),
@@ -532,9 +542,16 @@ export class TaskScheduler {
     const settings = this.db.getSettings();
     if (!settings.kcSessionCookie.trim() && !settings.manualAccessToken.trim()) return;
 
+    // Obscura piggyback: browse the site to keep CF clearance + session cookies fresh,
+    // and pull a fresher browser cookie into settings if the stored one drifted.
+    if (this.obscura?.isEnabled()) {
+      await this.obscura.warmClearance().catch(() => null);
+      await this.obscura.syncCookiesIntoSettings().catch(() => null);
+    }
+
     const session = await verifyAndExchangeSession({
-      kcSessionCookie: settings.kcSessionCookie,
-      manualAccessToken: settings.manualAccessToken,
+      kcSessionCookie: this.db.getSettings().kcSessionCookie,
+      manualAccessToken: this.db.getSettings().manualAccessToken,
     }).catch(() => null);
     if (!session) return;
 
@@ -608,8 +625,9 @@ export class TaskScheduler {
     }
   }
 
-  private async executeBookingTaskInner(task: BookingTask): Promise<void> {
+  private async executeBookingTaskInner(task: BookingTask, rescueAttempt = 0): Promise<void> {
     const settings = this.db.getSettings();
+    let matchedShowId: string | undefined;
     const warmValid =
       this.prewarmedCache !== null && Date.now() - this.prewarmedCache.at < 60_000;
     let activeAccount: 'primary' | 'backup' = 'primary';
@@ -723,13 +741,35 @@ export class TaskScheduler {
         });
         return;
       }
+      matchedShowId = match.show.id;
 
+      matchedShowId = match.show.id;
       this.log(
         'info',
         'TASK_TRIGGERED',
         `Triggered "${task.label}" — checking ${match.show.date} ${formatShowTime12h(match.show.time)} (${match.show.format}).`,
         task.id
       );
+
+      // Proactive: some high-demand shows enforce Turnstile at lock time — warm the
+      // Obscura browser clearance first so the direct lock inherits fresh cookies.
+      if (this.obscura?.isEnabled()) {
+        try {
+          const policy = await fetchShowHoldPolicy(match.show.id);
+          if (policy.turnstileRequired) {
+            await this.obscura.warmClearance();
+            await this.obscura.syncCookiesIntoSettings().catch(() => null);
+            this.log(
+              'warn',
+              'TURNSTILE_POLICY',
+              'Show enforces Turnstile at lock — warmed browser clearance via Obscura before firing.',
+              task.id
+            );
+          }
+        } catch {
+          // hold-policy probe is best-effort only
+        }
+      }
 
       // Check if Dual-Account Simultaneous Firing is enabled & Backup Account is ready
       let backupSession: Awaited<ReturnType<typeof verifyAndExchangeSession>> | null = null;
@@ -1183,6 +1223,56 @@ export class TaskScheduler {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Booking execution failed';
       if (isTurnstileBlockError(err)) {
+        if (this.obscura?.isEnabled() && rescueAttempt < 1) {
+          this.events.broadcast('turnstile_challenge_started', {
+            taskId: task.id,
+            showId: matchedShowId,
+          });
+          this.log(
+            'warn',
+            'TURNSTILE_RESCUE_STARTED',
+            `Turnstile challenge detected — opening Obscura browser window for verification.`,
+            task.id
+          );
+          await sendTelegramMessage(
+            settings.telegramBotToken,
+            settings.telegramChatId,
+            `🛡️ <b>Security Check Required</b>\nTask <b>${task.label}</b> hit <code>HOLD_TURNSTILE_REQUIRED</code>. Complete the verification in the opened browser window to auto-retry.`
+          ).catch(() => null);
+
+          const rescue = await this.obscura.rescueTurnstile({
+            taskId: task.id,
+            showId: matchedShowId,
+          });
+          if (rescue.ok) {
+            this.events.broadcast('turnstile_challenge_resolved', {
+              taskId: task.id,
+              showId: matchedShowId,
+            });
+            this.log(
+              'success',
+              'TURNSTILE_RESCUE_RESOLVED',
+              `Turnstile verified (${rescue.status}) — retrying seat lock once.`,
+              task.id
+            );
+            const latestTask = this.db.getTask(task.id) ?? task;
+            await this.executeBookingTaskInner(latestTask, rescueAttempt + 1);
+            return;
+          }
+
+          this.events.broadcast('turnstile_challenge_failed', {
+            taskId: task.id,
+            showId: matchedShowId,
+            error: rescue.error,
+          });
+          this.log(
+            'warn',
+            'TURNSTILE_RESCUE_FAILED',
+            `Turnstile rescue did not complete (${rescue.status}): ${rescue.error ?? 'unknown'}`,
+            task.id
+          );
+        }
+
         const reason =
           'Paused: Star Cineplex requested a Turnstile security check (HOLD_TURNSTILE_REQUIRED). Complete security verification on starcineplex.com before resuming.';
         this.log('warn', 'TURNSTILE_REQUIRED', reason, task.id);

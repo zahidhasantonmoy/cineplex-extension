@@ -1,5 +1,6 @@
 import { ObscuraBrowserSession } from '../browser/obscura.js';
 import { SITE_BASE } from '../core/types.js';
+import type { ObscuraManager } from './obscuraManager.js';
 
 let loginInProgress = false;
 
@@ -9,7 +10,8 @@ export function isBrowserLoginInProgress(): boolean {
 
 export async function startInteractiveBrowserLogin(
   onCaptured: (kcSessionCookie: string) => Promise<void>,
-  onError: (message: string) => void
+  onError: (message: string) => void,
+  options?: { obscuraManager?: ObscuraManager }
 ): Promise<{ started: boolean; error?: string }> {
   if (loginInProgress) {
     return {
@@ -18,8 +20,11 @@ export async function startInteractiveBrowserLogin(
     };
   }
 
+  const managerEnabled = Boolean(options?.obscuraManager?.isEnabled());
   const useObscuraCdp =
-    Boolean(process.env.OBSCURA_CDP_URL?.trim()) || process.env.USE_OBSCURA_AUTH === 'true';
+    managerEnabled ||
+    Boolean(process.env.OBSCURA_CDP_URL?.trim()) ||
+    process.env.USE_OBSCURA_AUTH === 'true';
 
   if (
     !useObscuraCdp &&
@@ -38,18 +43,23 @@ export async function startInteractiveBrowserLogin(
 
   void (async () => {
     let browser: import('playwright').Browser | null = null;
-    let obscuraSession: ObscuraBrowserSession | null = null;
+    let oneShotObscura: ObscuraBrowserSession | null = null;
+    let sharedContextPage = false;
+    let page: import('playwright').Page | null = null;
     try {
       let context: import('playwright').BrowserContext;
-      let page: import('playwright').Page;
 
-      if (useObscuraCdp) {
-        obscuraSession = new ObscuraBrowserSession({
+      if (managerEnabled && options?.obscuraManager) {
+        context = await options.obscuraManager.getContext();
+        page = await context.newPage();
+        sharedContextPage = true;
+      } else if (useObscuraCdp) {
+        oneShotObscura = new ObscuraBrowserSession({
           cdpUrl: process.env.OBSCURA_CDP_URL,
           monitorNetwork: true,
         });
-        context = await obscuraSession.connect();
-        page = await obscuraSession.newPage();
+        context = await oneShotObscura.connect();
+        page = await oneShotObscura.newPage();
       } else {
         const { chromium } = await import('playwright');
         browser = await chromium.launch({
@@ -64,7 +74,7 @@ export async function startInteractiveBrowserLogin(
       await page.goto(`${SITE_BASE}/login`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
 
       // Wait for any Turnstile challenge if present before polling for session cookie
-      const verifier = obscuraSession ?? new ObscuraBrowserSession();
+      const verifier = oneShotObscura ?? new ObscuraBrowserSession();
       const turnstileState = await verifier.waitForTurnstileVerification(page, 120_000);
       if (
         turnstileState.detected &&
@@ -101,7 +111,10 @@ export async function startInteractiveBrowserLogin(
       onError(err instanceof Error ? err.message : 'Failed to launch browser sign-in window.');
     } finally {
       loginInProgress = false;
-      await obscuraSession?.close().catch(() => null);
+      if (sharedContextPage && page) {
+        await page.close().catch(() => null);
+      }
+      await oneShotObscura?.close().catch(() => null);
       await browser?.close().catch(() => null);
     }
   })();

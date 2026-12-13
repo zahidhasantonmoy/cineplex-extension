@@ -2,9 +2,15 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { describe, it } from 'node:test';
-import type { Page } from 'playwright';
+import type { BrowserContext, Page } from 'playwright';
 import { ObscuraBrowserSession } from '../browser/obscura.js';
-import { ApiClient } from '../network/api-client.js';
+import { AppDatabase } from '../db.js';
+import {
+  ApiClient,
+  setBrowserTransportProvider,
+  setExtraCookieProvider,
+} from '../network/api-client.js';
+import { ObscuraManager, type ManagedObscuraSession } from '../services/obscuraManager.js';
 import {
   isNonIdempotentBookingOperation,
   NetworkApiError,
@@ -204,5 +210,113 @@ describe('Centralized Network Layer & Obscura Integration', () => {
       1000
     );
     assert.equal(closedResult.status, 'not_present');
+  });
+
+  it('ObscuraManager syncs envelope cookies and feeds extra cookie provider', async () => {
+    const prevFlow = process.env.USE_OBSCURA_FLOW;
+    process.env.USE_OBSCURA_FLOW = 'true';
+    const tmpDir = `C:/Users/zahid/AppData/Local/Temp/obscura-mgr-test-${Date.now()}`;
+    const db = new AppDatabase(tmpDir);
+    db.updateSettings({ kcSessionCookie: 'stored-kc-cookie-1234567890' });
+
+    const addedCookies: Array<{ name: string; value: string }> = [];
+    const fakeContext = {
+      addCookies: async (cookies: Array<{ name: string; value: string }>) => {
+        addedCookies.push(...cookies);
+      },
+      newPage: async () => ({
+        goto: async () => null,
+        waitForLoadState: async () => null,
+        close: async () => null,
+      }),
+    } as unknown as BrowserContext;
+
+    const fakeSession: ManagedObscuraSession = {
+      connect: async () => fakeContext,
+      extractCookies: async () => [
+        { name: '__Host-kc_session', value: 'fresh-kc-cookie-9999999999' },
+        { name: 'cf_clearance', value: 'cf-val-123' },
+        { name: 'kichole_inv_aff', value: 'node-b' },
+      ],
+      waitForTurnstileVerification: async () => ({ status: 'verified', detected: true }),
+      close: async () => undefined,
+    };
+
+    const manager = new ObscuraManager({
+      db,
+      sessionFactory: () => fakeSession,
+      verifySession: async ({ kcSessionCookie }) => ({
+        authState: {
+          authenticated: Boolean(kcSessionCookie),
+          mode: 'cookie',
+          lastCheckedAt: new Date().toISOString(),
+        },
+        accessToken: 'jwt-ok',
+      }),
+    });
+
+    try {
+      await manager.getContext();
+      assert.equal(addedCookies[0]?.name, '__Host-kc_session');
+      assert.equal(addedCookies[0]?.value, 'stored-kc-cookie-1234567890');
+
+      const sync = await manager.syncCookiesIntoSettings();
+      assert.equal(sync.updatedKc, true);
+      assert.equal(sync.cookieCount, 3);
+      assert.equal(db.getSettings().kcSessionCookie, 'fresh-kc-cookie-9999999999');
+
+      const extra = manager.getExtraCookieHeader();
+      assert.ok(extra.includes('cf_clearance=cf-val-123'));
+      assert.ok(extra.includes('kichole_inv_aff=node-b'));
+      assert.ok(!extra.includes('__Host-kc_session'));
+    } finally {
+      await manager.close();
+      db.close();
+      if (prevFlow === undefined) delete process.env.USE_OBSCURA_FLOW;
+      else process.env.USE_OBSCURA_FLOW = prevFlow;
+    }
+  });
+
+  it('ApiClient browser-transport fallback triggers on 403 CF challenge for /api/auth/token, never for /lock-seats', async () => {
+    let browserCalls = 0;
+    setBrowserTransportProvider(() => async () => {
+      browserCalls += 1;
+      return {
+        status: 200,
+        ok: true,
+        headers: { 'content-type': 'application/json' },
+        text: JSON.stringify({ accessToken: 'from-browser' }),
+      };
+    });
+    setExtraCookieProvider(() => 'cf_clearance=abc');
+
+    try {
+      const fetchClient = new FetchClient({
+        logger: () => undefined,
+        fetchImpl: async () => {
+          return new Response('<html>Just a moment... cf-chl</html>', {
+            status: 403,
+            headers: { 'cf-mitigated': 'challenge' },
+          });
+        },
+      });
+      const api = new ApiClient(fetchClient);
+
+      const authRes = await api.requestRaw('https://starcineplex.com/api/auth/token', {
+        headers: { Cookie: '__Host-kc_session=xyz' },
+      });
+      assert.equal(authRes.status, 200);
+      assert.equal(browserCalls, 1);
+
+      const lockRes = await api.requestRaw(
+        'https://api.kichole.com/inventory/api/shows/123/lock-seats',
+        { method: 'POST', body: '{}' }
+      );
+      assert.equal(lockRes.status, 403);
+      assert.equal(browserCalls, 1); // Never triggered on lock-seats
+    } finally {
+      setBrowserTransportProvider(null);
+      setExtraCookieProvider(null);
+    }
   });
 });

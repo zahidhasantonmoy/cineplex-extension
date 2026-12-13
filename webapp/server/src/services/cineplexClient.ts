@@ -13,7 +13,7 @@ import {
   type Venue,
 } from '../core/types.js';
 import { isValidUuid } from '../core/validators.js';
-import { cineplexApiClient } from '../network/api-client.js';
+import { appendExtraCookies, cineplexApiClient } from '../network/api-client.js';
 import { NetworkApiError } from '../network/error-handler.js';
 import { centralizedFetch } from '../network/fetch-client.js';
 import { getKiCholeClock, getServerNowMs } from '../network/response-interceptor.js';
@@ -228,6 +228,23 @@ export async function fetchSeatMap(seatMapId: string): Promise<HallSeatMap> {
   };
 }
 
+export interface ShowHoldPolicy {
+  turnstileRequired?: boolean;
+  highDemand?: boolean;
+  maxSeatsHeld?: number;
+}
+
+/** Probe whether a show enforces a Turnstile check at lock time (same endpoint the extension uses). */
+export async function fetchShowHoldPolicy(showId: string): Promise<ShowHoldPolicy> {
+  if (!isValidUuid(showId)) {
+    throw new CineplexApiError('Invalid showId UUID', 400);
+  }
+  const { data } = await fetchJson<ShowHoldPolicy>(
+    `${API_BASE}/inventory/api/shows/${showId}/hold-policy`
+  );
+  return data;
+}
+
 export async function verifyAndExchangeSession(params: {
   kcSessionCookie?: string;
   manualAccessToken?: string;
@@ -236,7 +253,7 @@ export async function verifyAndExchangeSession(params: {
   const cookieVal = normalizeKcCookieValue(params.kcSessionCookie ?? '');
 
   if (cookieVal) {
-    const cookieHeader = `__Host-kc_session=${cookieVal}; kc_hint=1`;
+    const cookieHeader = appendExtraCookies(`__Host-kc_session=${cookieVal}; kc_hint=1`);
     const fetchToken = () =>
       cineplexApiClient.requestRaw(`${SITE_BASE}/api/auth/token`, {
         method: 'GET',
@@ -549,7 +566,7 @@ export async function initiateCheckoutPayment(params: {
         'Checkout Server Action requires __Host-kc_session cookie. Seats are locked; paste cookie to auto-checkout.',
     };
   }
-  const cookieHeader = `__Host-kc_session=${cookieVal}; kc_hint=1`;
+  const cookieHeader = appendExtraCookies(`__Host-kc_session=${cookieVal}; kc_hint=1`);
 
   let termsVersion = 2;
   try {

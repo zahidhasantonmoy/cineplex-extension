@@ -38,7 +38,12 @@ import {
   verifyAndExchangeSession,
 } from './services/cineplexClient.js';
 import { centralizedFetch } from './network/fetch-client.js';
+import {
+  setBrowserTransportProvider,
+  setExtraCookieProvider,
+} from './network/api-client.js';
 import { EventsHub } from './services/eventsHub.js';
+import { ObscuraManager } from './services/obscuraManager.js';
 import { TaskScheduler } from './services/scheduler.js';
 import { sendTelegramMessage, sendTelegramQrPhoto } from './services/telegram.js';
 import { TelegramBotController } from './services/telegramBot.js';
@@ -88,7 +93,13 @@ async function main(): Promise<void> {
 
   const db = new AppDatabase(process.env.DATA_DIR ?? resolve(__dirname, '../../data'));
   const events = new EventsHub();
-  const scheduler = new TaskScheduler(db, events, 5_000, APP_PUBLIC_URL);
+  const obscuraManager = new ObscuraManager({
+    db,
+    emit: (event, data) => events.broadcast(event, data),
+  });
+  setExtraCookieProvider(() => obscuraManager.getExtraCookieHeader());
+  setBrowserTransportProvider(() => obscuraManager.getBrowserTransport());
+  const scheduler = new TaskScheduler(db, events, 5_000, APP_PUBLIC_URL, obscuraManager);
   const telegramBot = new TelegramBotController(db, events, APP_PUBLIC_URL);
 
   const emitError = (source: string, code: string, error: string, detail: string) => {
@@ -461,7 +472,8 @@ async function main(): Promise<void> {
         });
         events.broadcast('audit_log', logEntry);
         emitError('auth', 'BROWSER_LOGIN_FAILED', 'Browser Sign-In did not complete', errMsg);
-      }
+      },
+      { obscuraManager }
     );
 
     if (!result.started) {
@@ -1118,6 +1130,22 @@ async function main(): Promise<void> {
     return reply;
   });
 
+  // --- Obscura Browser Flow Status & Controls ---
+  app.get('/api/obscura/status', async () => obscuraManager.status());
+
+  app.post('/api/obscura/warm', async () => {
+    const warm = await obscuraManager.warmClearance();
+    const sync = warm.ok
+      ? await obscuraManager.syncCookiesIntoSettings().catch(() => ({ updatedKc: false, cookieCount: 0 }))
+      : { updatedKc: false, cookieCount: 0 };
+    return { status: obscuraManager.status(), warm, sync };
+  });
+
+  app.post('/api/obscura/sync', async () => {
+    const sync = await obscuraManager.syncCookiesIntoSettings();
+    return { status: obscuraManager.status(), sync };
+  });
+
   const webDistDir = resolve(__dirname, '../../web/dist');
   if (existsSync(join(webDistDir, 'index.html'))) {
     await app.register(fastifyStatic, {
@@ -1144,9 +1172,37 @@ async function main(): Promise<void> {
   scheduler.start();
   telegramBot.start();
 
+  if (obscuraManager.isEnabled()) {
+    void obscuraManager
+      .getContext()
+      .then(() => obscuraManager.seedCookiesFromSettings())
+      .then(() => {
+        const logEntry = db.addAuditLog({
+          id: randomUUID(),
+          level: 'info',
+          action: 'OBSCURA_WARM_STARTUP',
+          message: `Obscura persistent context ready (${obscuraManager.getMode()}).`,
+          createdAt: new Date().toISOString(),
+        });
+        events.broadcast('audit_log', logEntry);
+      })
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const logEntry = db.addAuditLog({
+          id: randomUUID(),
+          level: 'warn',
+          action: 'OBSCURA_STARTUP_WARN',
+          message: `Obscura startup warm failed (falling back to direct HTTP): ${msg}`,
+          createdAt: new Date().toISOString(),
+        });
+        events.broadcast('audit_log', logEntry);
+      });
+  }
+
   const shutdown = async () => {
     telegramBot.stop();
     scheduler.stop();
+    await obscuraManager.close();
     await app.close();
     db.close();
     process.exit(0);
