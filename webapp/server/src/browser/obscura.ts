@@ -12,6 +12,7 @@ export type TurnstileStatus =
 export interface TurnstileWaitResult {
   status: TurnstileStatus;
   detected: boolean;
+  token?: string;
   verifiedAt?: string;
   error?: string;
 }
@@ -158,6 +159,7 @@ export class ObscuraBrowserSession {
   async detectTurnstileChallenge(page: Page): Promise<{
     detected: boolean;
     hasResponseToken: boolean;
+    token?: string;
     expired: boolean;
   }> {
     if (page.isClosed()) {
@@ -182,6 +184,7 @@ export class ObscuraBrowserSession {
       return {
         detected: Boolean(iframe || container || tokenInput),
         hasResponseToken: tokenValue.length > 0,
+        token: tokenValue.length > 0 ? tokenValue : undefined,
         expired,
       };
     });
@@ -193,9 +196,18 @@ export class ObscuraBrowserSession {
    */
   async waitForTurnstileVerification(
     page: Page,
-    timeoutMs = 120_000
+    timeoutMs = 120_000,
+    mountGraceMs = 0
   ): Promise<TurnstileWaitResult> {
-    const initial = await this.detectTurnstileChallenge(page);
+    let initial = await this.detectTurnstileChallenge(page);
+    if (!initial.detected && mountGraceMs > 0) {
+      const graceDeadline = Date.now() + mountGraceMs;
+      while (Date.now() < graceDeadline && !page.isClosed()) {
+        await new Promise((r) => setTimeout(r, 400));
+        initial = await this.detectTurnstileChallenge(page);
+        if (initial.detected) break;
+      }
+    }
     if (!initial.detected) {
       return { status: 'not_present', detected: false };
     }
@@ -203,6 +215,7 @@ export class ObscuraBrowserSession {
       return {
         status: 'verified',
         detected: true,
+        token: initial.token,
         verifiedAt: new Date().toISOString(),
       };
     }
@@ -238,6 +251,7 @@ export class ObscuraBrowserSession {
         return {
           status: 'verified',
           detected: true,
+          token: state.token,
           verifiedAt: new Date().toISOString(),
         };
       }

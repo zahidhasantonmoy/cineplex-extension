@@ -1146,6 +1146,60 @@ async function main(): Promise<void> {
     return { status: obscuraManager.status(), sync };
   });
 
+  app.post<{ Params: { taskId: string } }>(
+    '/api/obscura/rescue/:taskId',
+    async (req, reply) => {
+      const task = db.getTask(req.params.taskId);
+      if (!task) {
+        return reply.code(404).send({
+          error: 'Task not found',
+          detail: `No task exists with ID ${req.params.taskId}.`,
+          code: 'TASK_NOT_FOUND',
+        });
+      }
+
+      const showId = task.handoff?.showId;
+
+      events.broadcast('turnstile_challenge_started', {
+        taskId: task.id,
+        showId,
+      });
+
+      const rescue = await obscuraManager.rescueTurnstile({
+        taskId: task.id,
+        showId,
+      });
+
+      if (!rescue.ok) {
+        events.broadcast('turnstile_challenge_failed', {
+          taskId: task.id,
+          showId,
+          error: rescue.error,
+        });
+        return reply.code(400).send({
+          ok: false,
+          rescue,
+          error: rescue.error ?? 'Turnstile verification did not complete.',
+        });
+      }
+
+      events.broadcast('turnstile_challenge_resolved', {
+        taskId: task.id,
+        showId,
+      });
+      const resumed = db.saveTask({
+        ...task,
+        status: 'scheduled',
+        statusReason: 'Turnstile verified — auto-resuming...',
+        lastError: undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      events.broadcast('task_updated', resumed);
+      const triggered = await scheduler.runTaskNow(task.id);
+      return { ok: true, rescue, task: triggered ?? resumed };
+    }
+  );
+
   const webDistDir = resolve(__dirname, '../../web/dist');
   if (existsSync(join(webDistDir, 'index.html'))) {
     await app.register(fastifyStatic, {

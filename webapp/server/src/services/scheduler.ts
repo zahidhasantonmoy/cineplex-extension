@@ -1224,6 +1224,12 @@ export class TaskScheduler {
       const msg = err instanceof Error ? err.message : 'Booking execution failed';
       if (isTurnstileBlockError(err)) {
         if (this.obscura?.isEnabled() && rescueAttempt < 1) {
+          this.updateTask(task, {
+            status: 'paused',
+            statusReason:
+              'Paused: Waiting for manual Turnstile verification in visible browser window...',
+            lastError: msg,
+          });
           this.events.broadcast('turnstile_challenge_started', {
             taskId: task.id,
             showId: matchedShowId,
@@ -1231,13 +1237,13 @@ export class TaskScheduler {
           this.log(
             'warn',
             'TURNSTILE_RESCUE_STARTED',
-            `Turnstile challenge detected — opening Obscura browser window for verification.`,
+            `Paused for manual verification — opening browser window for Turnstile check.`,
             task.id
           );
           await sendTelegramMessage(
             settings.telegramBotToken,
             settings.telegramChatId,
-            `🛡️ <b>Security Check Required</b>\nTask <b>${task.label}</b> hit <code>HOLD_TURNSTILE_REQUIRED</code>. Complete the verification in the opened browser window to auto-retry.`
+            `🛡️ <b>Security Check Required (Paused)</b>\nTask <b>${task.label}</b> hit <code>HOLD_TURNSTILE_REQUIRED</code>. Complete the verification in the opened browser window to auto-resume.`
           ).catch(() => null);
 
           const rescue = await this.obscura.rescueTurnstile({
@@ -1252,11 +1258,15 @@ export class TaskScheduler {
             this.log(
               'success',
               'TURNSTILE_RESCUE_RESOLVED',
-              `Turnstile verified (${rescue.status}) — retrying seat lock once.`,
+              `Turnstile verified (${rescue.status}) — auto-resuming and retrying seat lock.`,
               task.id
             );
-            const latestTask = this.db.getTask(task.id) ?? task;
-            await this.executeBookingTaskInner(latestTask, rescueAttempt + 1);
+            const resumed = this.updateTask(this.db.getTask(task.id) ?? task, {
+              status: 'running',
+              statusReason: 'Turnstile verified — auto-resuming booking...',
+              lastError: undefined,
+            });
+            await this.executeBookingTaskInner(resumed, rescueAttempt + 1);
             return;
           }
 

@@ -21,7 +21,11 @@ const ENVELOPE_COOKIE_NAMES = new Set(['cf_clearance', '__cf_bm', 'kichole_inv_a
 export interface ManagedObscuraSession {
   connect(): Promise<BrowserContext>;
   extractCookies(targetUrl: string): Promise<Array<{ name: string; value: string }>>;
-  waitForTurnstileVerification(page: Page, timeoutMs?: number): Promise<TurnstileWaitResult>;
+  waitForTurnstileVerification(
+    page: Page,
+    timeoutMs?: number,
+    mountGraceMs?: number
+  ): Promise<TurnstileWaitResult>;
   close(): Promise<void>;
 }
 
@@ -37,6 +41,7 @@ export interface ObscuraManagerOptions {
 export interface ObscuraRescueResult {
   ok: boolean;
   status: TurnstileWaitResult['status'];
+  token?: string;
   error?: string;
   cookiesSynced?: boolean;
 }
@@ -204,36 +209,41 @@ export class ObscuraManager {
       const session = this.session ?? (await this.getContext(), this.session);
       if (!session) return { updatedKc: false, cookieCount: 0 };
       const cookies = await session.extractCookies(SITE_BASE);
-
-      this.extraCookieHeader = cookies
-        .filter((c) => ENVELOPE_COOKIE_NAMES.has(c.name))
-        .map((c) => `${c.name}=${c.value}`)
-        .join('; ');
-
-      let updatedKc = false;
-      const kc = cookies.find((c) => c.name === KC_COOKIE_NAME);
-      if (kc?.value && kc.value.trim().length > 10) {
-        this.contextHasKcCookie = true;
-        const storedVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
-        if (kc.value !== storedVal) {
-          const verify = this.options.verifySession ?? verifyAndExchangeSession;
-          const { authState } = await verify({ kcSessionCookie: kc.value });
-          if (authState.authenticated) {
-            this.options.db.updateSettings({ kcSessionCookie: kc.value, authState });
-            updatedKc = true;
-            this.options.emit?.('auth_updated', authState);
-          }
-        }
-      }
-
-      this.lastSyncAt = new Date().toISOString();
-      return { updatedKc, cookieCount: cookies.length };
+      return await this.applyCookiesList(cookies);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (this.isConnectionError(err)) this.resetConnection();
       this.lastError = message;
       return { updatedKc: false, cookieCount: 0 };
     }
+  }
+
+  private async applyCookiesList(
+    cookies: Array<{ name: string; value: string }>
+  ): Promise<ObscuraSyncResult> {
+    this.extraCookieHeader = cookies
+      .filter((c) => ENVELOPE_COOKIE_NAMES.has(c.name))
+      .map((c) => `${c.name}=${c.value}`)
+      .join('; ');
+
+    let updatedKc = false;
+    const kc = cookies.find((c) => c.name === KC_COOKIE_NAME);
+    if (kc?.value && kc.value.trim().length > 10) {
+      this.contextHasKcCookie = true;
+      const storedVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
+      if (kc.value !== storedVal) {
+        const verify = this.options.verifySession ?? verifyAndExchangeSession;
+        const { authState } = await verify({ kcSessionCookie: kc.value });
+        if (authState.authenticated) {
+          this.options.db.updateSettings({ kcSessionCookie: kc.value, authState });
+          updatedKc = true;
+          this.options.emit?.('auth_updated', authState);
+        }
+      }
+    }
+
+    this.lastSyncAt = new Date().toISOString();
+    return { updatedKc, cookieCount: cookies.length };
   }
 
   getExtraCookieHeader(): string {
@@ -252,22 +262,96 @@ export class ObscuraManager {
   }): Promise<ObscuraRescueResult> {
     const timeoutMs =
       params.timeoutMs ?? Number(process.env.OBSCURA_CHALLENGE_TIMEOUT_MS ?? '120000');
+    const target = params.showId
+      ? `${SITE_BASE}/shows/${params.showId}/seats?lang=en`
+      : `${SITE_BASE}/checkout?lang=en`;
+
+    // Use external headed CDP browser when configured, or launch a visible Playwright window
+    // when a GUI display is available so the authorized user can complete Turnstile manually.
+    const useExternalCdp = Boolean(process.env.OBSCURA_CDP_URL?.trim());
+    const hasGuiDisplay =
+      process.platform !== 'linux' ||
+      Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+
+    if (!useExternalCdp && !this.options.sessionFactory && hasGuiDisplay) {
+      let visibleBrowser: import('playwright').Browser | null = null;
+      try {
+        const { chromium } = await import('playwright');
+        visibleBrowser = await chromium.launch({ headless: false });
+        const visibleCtx = await visibleBrowser.newContext({
+          viewport: { width: 1180, height: 820 },
+        });
+        const cookieVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
+        if (cookieVal) {
+          await visibleCtx.addCookies([
+            {
+              name: KC_COOKIE_NAME,
+              value: cookieVal,
+              url: `${SITE_BASE}/`,
+              secure: true,
+              httpOnly: true,
+              sameSite: 'Lax',
+            },
+          ]);
+        }
+        const page = await visibleCtx.newPage();
+        await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => null);
+        await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => null);
+
+        const verifier = new ObscuraBrowserSession();
+        const res = await verifier.waitForTurnstileVerification(page, timeoutMs, 3_000);
+        this.lastRescueAt = new Date().toISOString();
+        this.lastRescueStatus = res.status;
+
+        if (res.status === 'verified') {
+          const allCookies = await visibleCtx.cookies().catch(() => []);
+          const sync = await this.applyCookiesList(
+            allCookies.map((c) => ({ name: c.name, value: c.value }))
+          ).catch(() => null);
+          return {
+            ok: true,
+            status: res.status,
+            token: res.token,
+            cookiesSynced: Boolean(sync?.cookieCount),
+          };
+        }
+
+        const errMsg =
+          res.error ??
+          (res.status === 'not_present'
+            ? 'No Turnstile challenge appeared on the show page; verify directly on starcineplex.com if needed.'
+            : `Turnstile rescue ${res.status}`);
+        this.lastError = errMsg;
+        return { ok: false, status: res.status, error: errMsg };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastError = message;
+        this.lastRescueAt = new Date().toISOString();
+        this.lastRescueStatus = 'failed';
+        return { ok: false, status: 'failed', error: message };
+      } finally {
+        await visibleBrowser?.close().catch(() => null);
+      }
+    }
+
     try {
       const context = await this.getContext();
       const page = await context.newPage();
       try {
-        const target = params.showId
-          ? `${SITE_BASE}/shows/${params.showId}/seats?lang=en`
-          : `${SITE_BASE}/checkout?lang=en`;
         await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => null);
         await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => null);
-        const res = await this.session!.waitForTurnstileVerification(page, timeoutMs);
+        const res = await this.session!.waitForTurnstileVerification(page, timeoutMs, 3_000);
         this.lastRescueAt = new Date().toISOString();
         this.lastRescueStatus = res.status;
         const ok = res.status === 'verified';
         if (ok) {
           const sync = await this.syncCookiesIntoSettings().catch(() => null);
-          return { ok: true, status: res.status, cookiesSynced: Boolean(sync?.cookieCount) };
+          return {
+            ok: true,
+            status: res.status,
+            token: res.token,
+            cookiesSynced: Boolean(sync?.cookieCount),
+          };
         }
         const errMsg =
           res.error ??

@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
+import { apiFetch } from '@/shared/api-client/client';
 import type { BookingTask, Hall, PaymentHandoff, TaskStatus, Venue } from '@/shared/types';
 import { formatBdt, formatShowTime12h } from '@/shared/utils/formatters';
 
@@ -61,6 +62,21 @@ export function TasksPanel({
 }: TasksPanelProps) {
   const [filter, setFilter] = useState<FilterTab>('all');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [rescuingId, setRescuingId] = useState<string | null>(null);
+
+  const handleTurnstileRescue = async (taskId: string) => {
+    setRescuingId(taskId);
+    try {
+      await apiFetch(`/api/obscura/rescue/${encodeURIComponent(taskId)}`, {
+        method: 'POST',
+        body: '{}',
+      });
+    } catch {
+      // Error surfaces via SSE/audit log and task status
+    } finally {
+      setRescuingId(null);
+    }
+  };
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -277,6 +293,20 @@ export function TasksPanel({
                         <Rocket className="h-3.5 w-3.5" />
                       </button>
                     )}
+                    {task.status === 'paused' &&
+                      (task.lastError?.includes('HOLD_TURNSTILE_REQUIRED') ||
+                        task.statusReason?.includes('Turnstile')) && (
+                        <button
+                          type="button"
+                          disabled={rescuingId === task.id}
+                          onClick={() => void handleTurnstileRescue(task.id)}
+                          title="Open visible browser for manual Turnstile verification and auto-resume"
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50"
+                        >
+                          <ShieldAlert className="h-3 w-3" />
+                          {rescuingId === task.id ? 'Verifying...' : 'Verify & Resume'}
+                        </button>
+                      )}
                     {task.status === 'paused' || task.status === 'needs_auth' ? (
                       <button
                         type="button"
