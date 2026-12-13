@@ -260,16 +260,22 @@ export class ObscuraManager {
           ? `${SITE_BASE}/shows/${params.showId}/seats?lang=en`
           : `${SITE_BASE}/checkout?lang=en`;
         await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => null);
+        await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => null);
         const res = await this.session!.waitForTurnstileVerification(page, timeoutMs);
         this.lastRescueAt = new Date().toISOString();
         this.lastRescueStatus = res.status;
-        const ok = res.status === 'verified' || res.status === 'not_present';
+        const ok = res.status === 'verified';
         if (ok) {
           const sync = await this.syncCookiesIntoSettings().catch(() => null);
           return { ok: true, status: res.status, cookiesSynced: Boolean(sync?.cookieCount) };
         }
-        this.lastError = res.error ?? `Turnstile rescue ${res.status}`;
-        return { ok: false, status: res.status, error: res.error ?? `Turnstile rescue ${res.status}` };
+        const errMsg =
+          res.error ??
+          (res.status === 'not_present'
+            ? 'Turnstile widget did not render in headless Obscura context; complete verification in a headed browser (OBSCURA_CDP_URL) or directly on starcineplex.com.'
+            : `Turnstile rescue ${res.status}`);
+        this.lastError = errMsg;
+        return { ok: false, status: res.status, error: errMsg };
       } finally {
         await page.close().catch(() => null);
       }

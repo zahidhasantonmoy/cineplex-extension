@@ -254,8 +254,20 @@ export class ObscuraBrowserSession {
 
   async extractCookies(targetUrl: string): Promise<Array<{ name: string; value: string }>> {
     if (!this.context) return [];
-    const cookies = await this.context.cookies(targetUrl);
-    return cookies.map((c) => ({ name: c.name, value: c.value }));
+    const filtered = await this.context.cookies(targetUrl).catch(() => []);
+    if (filtered.length > 0) {
+      return filtered.map((c) => ({ name: c.name, value: c.value }));
+    }
+    const all = await this.context.cookies().catch(() => []);
+    let host = '';
+    try {
+      host = new URL(targetUrl).hostname.toLowerCase();
+    } catch {
+      host = '';
+    }
+    return all
+      .filter((c) => !host || !c.domain || c.domain.toLowerCase().includes(host.replace(/^www\./, '')))
+      .map((c) => ({ name: c.name, value: c.value }));
   }
 
   async close(): Promise<void> {
