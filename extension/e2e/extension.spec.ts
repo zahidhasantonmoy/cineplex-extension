@@ -95,21 +95,20 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     // 3. Verify Smart Auto-Pick target seats & price appear
     await expect(sidepanel.getByText(/Target:/i)).toBeVisible({ timeout: 15_000 });
 
-    // 4. Expand Live Mini Seat Map & verify Open/Booked/Locked counts + manual override
+    // 4. Expand Live Mini Seat Map & verify open count + manual override
     await sidepanel.getByRole('button', { name: /Live Mini Seat Map/i }).click();
-    await expect(sidepanel.getByText(/Booked:\s*\d+/i)).toBeVisible();
-    await expect(sidepanel.getByText(/Locked:\s*\d+/i)).toBeVisible();
+    await expect(sidepanel.getByText(/\d+\/\d+\s*open/i)).toBeVisible();
     const openSeatBtn = sidepanel
       .locator('button[aria-label^="Seat "][aria-label$=", Available"]')
       .first();
     await expect(openSeatBtn).toBeVisible({ timeout: 10_000 });
     await openSeatBtn.click();
-    await expect(sidepanel.getByRole('button', { name: /Clear manual \(1\)/i })).toBeVisible();
-    await sidepanel.getByRole('button', { name: /Clear manual \(1\)/i }).click();
-    await expect(sidepanel.getByRole('button', { name: /Clear manual/i })).toHaveCount(0);
+    await expect(sidepanel.getByRole('button', { name: /Clear Picks/i })).toBeVisible();
+    await sidepanel.getByRole('button', { name: /Clear Picks/i }).click();
+    await expect(sidepanel.getByRole('button', { name: /Clear Picks/i })).toHaveCount(0);
 
     // 4b. Verify Auto-Sync (10s), BOTH Go to Login + Quick Login, Format selector, Schedule presets & sequential steps (1..6)
-    await expect(sidepanel.getByRole('button', { name: /Auto \d+s/i })).toBeVisible();
+    await expect(sidepanel.getByRole('button', { name: /Auto \d+s/i }).first()).toBeVisible();
     await expect(sidepanel.getByRole('button', { name: /Go to Login/i })).toBeVisible();
     await expect(sidepanel.locator('#format-select')).toBeVisible();
     await expect(sidepanel.locator('#custom-target-date')).toBeVisible();
@@ -120,11 +119,18 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
     await expect(sidepanel.locator('#force-dom-mode')).toBeVisible();
     await expect(sidepanel.locator('#max-budget')).toHaveCount(0);
 
-    // Switch to Schedule Later tab and verify quick preset populates schedule input
+    // Switch to Schedule Later tab and verify SC clock pill, Pre-Fire Lead, Measure, and Confirmation Modal
+    await expect(sidepanel.locator('[data-testid="server-clock-pill"]')).toBeVisible();
     await sidepanel.getByRole('button', { name: /^Schedule Later$/i }).click();
     await expect(sidepanel.locator('#schedule-launch-input')).toBeVisible();
+    await expect(sidepanel.locator('[data-testid="pre-fire-lead-input"]')).toHaveValue('350');
     await sidepanel.getByRole('button', { name: /\+5 min/i }).click();
     await expect(sidepanel.locator('#schedule-launch-input')).not.toHaveValue('');
+    await sidepanel.getByRole('button', { name: /^Arm Schedule$/i }).click();
+    await expect(sidepanel.locator('[data-testid="schedule-confirm-modal"]')).toBeVisible();
+    await sidepanel.locator('[data-testid="confirm-schedule-btn"]').click();
+    await expect(sidepanel.locator('[data-testid="top-notification-center"]')).toBeVisible();
+    await sidepanel.getByRole('button', { name: /^Cancel$/i }).click();
     await sidepanel.getByRole('button', { name: /^Start Now$/i }).click();
 
     // Verify 6-step sequential DOM order with Payment Handoff (Step 6) at the very bottom
@@ -160,11 +166,11 @@ test.describe('Star Cineplex Auto-Booker MV3 Real Extension E2E', () => {
       name: /^(Burst|Watch|Sniper|Watch & Auto-Book Drop.*)$/i,
     });
     await startBtn.click();
-    await expect(sidepanel.getByText(/Awake ON/i)).toBeVisible({ timeout: 5_000 });
+    await expect(sidepanel.getByText('Awake ON', { exact: true })).toBeVisible({ timeout: 5_000 });
     const stopBtn = sidepanel.getByRole('button', { name: /^Stop/i });
     await expect(stopBtn).toBeVisible({ timeout: 5_000 });
     await stopBtn.click();
-    await expect(sidepanel.getByText(/Awake ON/i)).toHaveCount(0);
+    await expect(sidepanel.getByText('Awake ON', { exact: true })).toHaveCount(0);
 
     // 7. Test REAL Quick Login Save + form fill on https://starcineplex.com/login
     await sidepanel.getByRole('button', { name: /Quick Login/i }).click();

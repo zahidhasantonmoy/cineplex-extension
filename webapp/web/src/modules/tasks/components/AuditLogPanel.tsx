@@ -37,7 +37,9 @@ export function AuditLogPanel({ logs }: AuditLogPanelProps) {
               <span className={`shrink-0 font-bold ${LEVEL_COLORS[entry.level]}`}>
                 [{entry.action}]
               </span>
-              <span className="text-zinc-300">{entry.message}</span>
+              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-zinc-300">
+                {entry.message}
+              </span>
             </div>
           ))
         )}

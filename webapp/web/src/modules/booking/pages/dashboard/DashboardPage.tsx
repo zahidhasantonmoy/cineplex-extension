@@ -220,6 +220,8 @@ export function DashboardPage({
   const [launchMode, setLaunchMode] = useState<'now' | 'schedule'>('now');
   const [scheduledAtLocal, setScheduledAtLocal] = useState('');
   const [preFireLeadMs, setPreFireLeadMs] = useState(350);
+  const [benchmarkingLead, setBenchmarkingLead] = useState(false);
+  const [benchmarkSummary, setBenchmarkSummary] = useState<string | null>(null);
   const [submittingTask, setSubmittingTask] = useState(false);
   const [pendingScheduleSummary, setPendingScheduleSummary] =
     useState<ScheduleSummaryData | null>(null);
@@ -227,6 +229,7 @@ export function DashboardPage({
   // Live Seat Map & Hall Seat Map (for hall-derived seat types)
   const [availability, setAvailability] = useState<AvailabilityResponse | null>(null);
   const [seatsLoading, setSeatsLoading] = useState(false);
+  const [seatMapAutoRefresh, setSeatMapAutoRefresh] = useState(false);
   const [manualSeatIds, setManualSeatIds] = useState<string[]>([]);
   const [secondarySeatIds, setSecondarySeatIds] = useState<string[]>([]);
   const [activeChoiceTab, setActiveChoiceTab] = useState<'primary' | 'secondary'>('primary');
@@ -442,10 +445,65 @@ export function DashboardPage({
     return map;
   }, [halls]);
 
-  const hallsForBranch = useMemo(
-    () => halls.filter((h) => !venueId || h.venueId === venueId),
-    [halls, venueId]
-  );
+  // Live bookable shows for the selected movie + branch on the chosen date (empty on Future/Upcoming dates)
+  const liveShowsOnSelectedDate = useMemo(() => {
+    if (isUpcomingMovieSelected) return [];
+    return showsForMovieAndBranch.filter(
+      (s) => isShowBookable(s) && (!date || s.date === date)
+    );
+  }, [isUpcomingMovieSelected, showsForMovieAndBranch, date]);
+
+  // Per-hall live stats (on chosen date AND across any open date for Future/Upcoming hints)
+  const hallLiveStatsMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        countOnDate: number;
+        formatsOnDate: string[];
+        countAnyDate: number;
+        formatsAnyDate: string[];
+      }
+    >();
+    const ensure = (hId: string) => {
+      let entry = map.get(hId);
+      if (!entry) {
+        entry = { countOnDate: 0, formatsOnDate: [], countAnyDate: 0, formatsAnyDate: [] };
+        map.set(hId, entry);
+      }
+      return entry;
+    };
+    for (const s of showsForMovieAndBranch) {
+      if (!s.hallId || !isShowBookable(s)) continue;
+      const e = ensure(s.hallId);
+      e.countAnyDate += 1;
+      const fmt = s.format?.toUpperCase();
+      if (fmt && !e.formatsAnyDate.includes(fmt)) e.formatsAnyDate.push(fmt);
+    }
+    for (const s of liveShowsOnSelectedDate) {
+      if (!s.hallId) continue;
+      const e = ensure(s.hallId);
+      e.countOnDate += 1;
+      const fmt = s.format?.toUpperCase();
+      if (fmt && !e.formatsOnDate.includes(fmt)) e.formatsOnDate.push(fmt);
+    }
+    return map;
+  }, [showsForMovieAndBranch, liveShowsOnSelectedDate]);
+
+  const hallsForBranch = useMemo(() => {
+    const branchHalls = halls.filter((h) => !venueId || h.venueId === venueId);
+    if (liveShowsOnSelectedDate.length === 0) return branchHalls;
+    return [...branchHalls].sort((a, b) => {
+      const aActive = (hallLiveStatsMap.get(a.id)?.countOnDate ?? 0) > 0 ? 0 : 1;
+      const bActive = (hallLiveStatsMap.get(b.id)?.countOnDate ?? 0) > 0 ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      return (a.name?.en ?? a.id).localeCompare(b.name?.en ?? b.id, undefined, { numeric: true });
+    });
+  }, [halls, venueId, liveShowsOnSelectedDate.length, hallLiveStatsMap]);
+
+  const activeLiveHalls = useMemo(() => {
+    if (liveShowsOnSelectedDate.length === 0) return [];
+    return hallsForBranch.filter((h) => (hallLiveStatsMap.get(h.id)?.countOnDate ?? 0) > 0);
+  }, [liveShowsOnSelectedDate.length, hallsForBranch, hallLiveStatsMap]);
 
   // Real supported cinema formats per Hall derived from live shows
   const hallFormatsMap = useMemo(() => {
@@ -463,11 +521,12 @@ export function DashboardPage({
     return map;
   }, [shows]);
 
-  // Formats actually available for the current Hall + Movie + Branch context
+  // Formats actually available for the current Hall + Movie + Branch + Date context
   const availableFormats = useMemo(() => {
     const set = new Set<string>();
+    const livePool = liveShowsOnSelectedDate.length > 0 ? liveShowsOnSelectedDate : showsForMovieAndBranch;
     if (hallFilter) {
-      for (const s of showsForMovieAndBranch) {
+      for (const s of livePool) {
         if (s.hallId === hallFilter && s.format) {
           set.add(s.format.toUpperCase());
         }
@@ -478,7 +537,7 @@ export function DashboardPage({
         }
       }
     } else {
-      for (const s of showsForMovieAndBranch) {
+      for (const s of livePool) {
         if (s.format) set.add(s.format.toUpperCase());
       }
       if (set.size === 0 && selectedMovie?.formats?.length) {
@@ -489,7 +548,7 @@ export function DashboardPage({
     }
     const list = Array.from(set).sort();
     return list.length > 0 ? list : ['2D'];
-  }, [hallFilter, showsForMovieAndBranch, hallFormatsMap, selectedMovie?.formats]);
+  }, [hallFilter, liveShowsOnSelectedDate, showsForMovieAndBranch, hallFormatsMap, selectedMovie?.formats]);
 
   // Auto-reset preferredFormat if the newly selected hall/movie does not support it (e.g. 3D in a 2D-only hall)
   useEffect(() => {
@@ -548,9 +607,13 @@ export function DashboardPage({
     [showsForDate, showId]
   );
 
+  // True when the movie DOES have live shows on the chosen date, but current Hall/Format/Time filters exclude all of them
+  const hasLiveFilterMismatch = liveShowsOnSelectedDate.length > 0 && showsForDate.length === 0;
+  const suggestedActiveHall = activeLiveHalls[0] ?? null;
+
   // When a future date or upcoming movie has no live show yet, use a reference live show from the exact same Hall (or Branch) as a 1:1 Hall Blueprint!
   const blueprintShow = useMemo(() => {
-    if (selectedShow) return null;
+    if (selectedShow || hasLiveFilterMismatch) return null;
     if (hallFilter) {
       const sameHall = shows.find((s) => s.hallId === hallFilter);
       if (sameHall) return sameHall;
@@ -562,7 +625,7 @@ export function DashboardPage({
       return shows.find((s) => s.venueId === venueId) ?? null;
     }
     return null;
-  }, [selectedShow, hallFilter, shows, showsForMovieAndBranch, venueId]);
+  }, [selectedShow, hasLiveFilterMismatch, hallFilter, shows, showsForMovieAndBranch, venueId]);
 
   const effectiveMapShow = selectedShow ?? blueprintShow;
   const isBlueprintMap = !selectedShow && Boolean(blueprintShow);
@@ -727,6 +790,16 @@ export function DashboardPage({
     void loadAvailability(effectiveMapShow?.id ?? '');
   }, [effectiveMapShow?.id, loadAvailability]);
 
+  useEffect(() => {
+    if (!seatMapAutoRefresh || !effectiveMapShow?.id || isBlueprintMap || activeTab !== 'dashboard') {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void loadAvailability(effectiveMapShow.id);
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [seatMapAutoRefresh, effectiveMapShow?.id, isBlueprintMap, activeTab, loadAvailability]);
+
   const handlePhoneChange = (nextPhone: string) => {
     setPhone(nextPhone);
     try {
@@ -752,6 +825,25 @@ export function DashboardPage({
       reportClientError('readiness', err);
     } finally {
       setReadinessBusy(false);
+    }
+  };
+
+  const handleBenchmarkLead = async () => {
+    setBenchmarkingLead(true);
+    try {
+      const res = await apiFetch<{
+        avgMs: number;
+        jitterMs: number;
+        recommendedLeadMs: number;
+      }>('/api/system/benchmark', { method: 'POST', body: '{}' });
+      setPreFireLeadMs(res.recommendedLeadMs);
+      setBenchmarkSummary(
+        `Measured avg ${res.avgMs}ms (jitter ${res.jitterMs}ms) → applied ${res.recommendedLeadMs}ms lead`
+      );
+    } catch (err) {
+      reportClientError('benchmark', err);
+    } finally {
+      setBenchmarkingLead(false);
     }
   };
 
@@ -1504,6 +1596,55 @@ export function DashboardPage({
                     )}
                   </div>
 
+                  {/* Quick "Playing in:" Hall Pills on Live Dates */}
+                  {activeLiveHalls.length > 0 && (
+                    <div
+                      data-testid="active-halls-pills"
+                      className="flex flex-wrap items-center gap-1.5 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-2"
+                    >
+                      <span className="text-[10px] font-semibold text-zinc-400">
+                        Playing in:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHallFilter('');
+                          setShowId('');
+                        }}
+                        className={`rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition ${
+                          !hallFilter
+                            ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        All ({liveShowsOnSelectedDate.length})
+                      </button>
+                      {activeLiveHalls.map((h) => {
+                        const st = hallLiveStatsMap.get(h.id);
+                        const active = hallFilter === h.id;
+                        return (
+                          <button
+                            key={h.id}
+                            type="button"
+                            onClick={() => {
+                              setHallFilter(h.id);
+                              setShowId('');
+                            }}
+                            className={`rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition ${
+                              active
+                                ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                                : 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200 hover:border-amber-400'
+                            }`}
+                          >
+                            {h.name?.en ?? h.id}
+                            {st?.formatsOnDate.length ? ` · ${st.formatsOnDate.join('/')}` : ''} (
+                            {st?.countOnDate ?? 0})
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
                   {/* Hall (FIRST) → Hall-Dependent Format → Time Slot */}
                   <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                     <div className="space-y-1">
@@ -1524,16 +1665,28 @@ export function DashboardPage({
                       >
                         <option value="">Any Hall</option>
                         {hallsForBranch.map((h) => {
+                          const st = hallLiveStatsMap.get(h.id);
                           const hFormats = hallFormatsMap.get(h.id);
-                          const fmtTag = hFormats?.length ? hFormats.join('/') : '';
+                          const fmtTag =
+                            liveShowsOnSelectedDate.length > 0 && st?.formatsOnDate.length
+                              ? st.formatsOnDate.join('/')
+                              : hFormats?.length
+                                ? hFormats.join('/')
+                                : '';
+                          const statusTag =
+                            liveShowsOnSelectedDate.length > 0
+                              ? st && st.countOnDate > 0
+                                ? ` · ${st.countOnDate} show${st.countOnDate > 1 ? 's' : ''}`
+                                : ` · 0 shows${date ? ` on ${formatDateLabel(date)}` : ''}`
+                              : st && st.countAnyDate > 0
+                                ? ' · Currently playing'
+                                : '';
                           return (
                             <option key={h.id} value={h.id}>
                               {h.name?.en ?? h.id}
                               {h.tier || h.hallType ? ` · ${h.tier ?? h.hallType}` : ''}
                               {fmtTag ? ` (${fmtTag})` : ''}
-                              {h.capacity || h.totalSeats
-                                ? ` · ${h.capacity ?? h.totalSeats} seats`
-                                : ''}
+                              {statusTag}
                             </option>
                           );
                         })}
@@ -1777,6 +1930,38 @@ export function DashboardPage({
                           ))
                         )}
                       </select>
+                      {hasLiveFilterMismatch && (
+                        <div
+                          data-testid="hall-mismatch-banner"
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/45 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200"
+                        >
+                          <span>
+                            {hallFilter
+                              ? `${hallNameMap.get(hallFilter) ?? 'Selected hall'} has 0 shows${
+                                  date ? ` on ${formatDateLabel(date)}` : ''
+                                } for this movie.`
+                              : 'No shows match the selected format/time filters.'}
+                          </span>
+                          {suggestedActiveHall && (
+                            <button
+                              type="button"
+                              data-testid="switch-active-hall-btn"
+                              onClick={() => {
+                                setHallFilter(suggestedActiveHall.id);
+                                setPreferredFormat('any');
+                                setTimeWindow('any');
+                                setShowId('');
+                              }}
+                              className="rounded-lg bg-amber-400 px-2.5 py-1 text-[10px] font-bold text-zinc-950 transition hover:bg-amber-300"
+                            >
+                              Switch to {suggestedActiveHall.name?.en ?? 'Active Hall'} (
+                              {hallLiveStatsMap.get(suggestedActiveHall.id)?.formatsOnDate.join('/') ||
+                                'Live'}{' '}
+                              · {hallLiveStatsMap.get(suggestedActiveHall.id)?.countOnDate ?? 1})
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>
@@ -1934,6 +2119,8 @@ export function DashboardPage({
                         onChangeChoiceTab={setActiveChoiceTab}
                         seatCount={seatCount}
                         onRefresh={() => void loadAvailability(effectiveMapShow.id)}
+                        autoRefresh={seatMapAutoRefresh}
+                        onToggleAutoRefresh={setSeatMapAutoRefresh}
                         hasBackupAccount={Boolean(settings?.backupAuth?.authenticated)}
                         useBackupDualFire={useBackupDualFire}
                         onToggleBackupDualFire={setUseBackupDualFire}
@@ -1976,6 +2163,27 @@ export function DashboardPage({
                           }
                         }}
                       />
+                    </div>
+                  ) : hasLiveFilterMismatch ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-950/25 px-3 py-4 text-[11px] text-amber-200">
+                      <span>
+                        Selected Hall/Filters have 0 live shows on this date — pick an active hall
+                        above to load its live seat map.
+                      </span>
+                      {suggestedActiveHall && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHallFilter(suggestedActiveHall.id);
+                            setPreferredFormat('any');
+                            setTimeWindow('any');
+                            setShowId('');
+                          }}
+                          className="rounded-lg bg-amber-400 px-2.5 py-1 text-[10px] font-bold text-zinc-950 transition hover:bg-amber-300"
+                        >
+                          Show {suggestedActiveHall.name?.en ?? 'Active Hall'} Seat Map
+                        </button>
+                      )}
                     </div>
                   ) : (
                     <div className="rounded-xl border border-dashed border-zinc-800 bg-zinc-950/60 px-3 py-4 text-center text-[11px] text-zinc-400">
@@ -2143,33 +2351,49 @@ export function DashboardPage({
                         className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
                       />
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px]">
-                        <label
-                          htmlFor="pre-fire-lead-input"
-                          className="font-medium text-sky-200"
-                        >
-                          Server-Time Pre-Fire Lead (ms)
-                        </label>
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            id="pre-fire-lead-input"
-                            data-testid="pre-fire-lead-input"
-                            type="number"
-                            min={0}
-                            max={3000}
-                            step={50}
-                            value={preFireLeadMs}
-                            onChange={(e) =>
-                              setPreFireLeadMs(
-                                Math.max(0, Math.min(3000, Number(e.target.value) || 0))
-                              )
-                            }
-                            className="w-20 rounded-lg border border-sky-500/40 bg-zinc-950 px-2 py-1 font-mono text-xs text-sky-200 outline-none focus:border-amber-400"
-                          />
-                          <span className="font-mono text-[10px] text-zinc-400">
-                            ms before SC time
-                          </span>
+                      <div className="space-y-1 pt-1 text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label
+                            htmlFor="pre-fire-lead-input"
+                            className="font-medium text-sky-200"
+                          >
+                            Server-Time Pre-Fire Lead (ms)
+                          </label>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <input
+                              id="pre-fire-lead-input"
+                              data-testid="pre-fire-lead-input"
+                              type="number"
+                              min={0}
+                              max={3000}
+                              step={50}
+                              value={preFireLeadMs}
+                              onChange={(e) =>
+                                setPreFireLeadMs(
+                                  Math.max(0, Math.min(3000, Number(e.target.value) || 0))
+                                )
+                              }
+                              className="w-20 rounded-lg border border-sky-500/40 bg-zinc-950 px-2 py-1 font-mono text-xs text-sky-200 outline-none focus:border-amber-400"
+                            />
+                            <button
+                              type="button"
+                              data-testid="benchmark-lead-btn"
+                              disabled={benchmarkingLead}
+                              onClick={() => void handleBenchmarkLead()}
+                              className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-200 transition hover:bg-emerald-900/50 disabled:opacity-50"
+                            >
+                              {benchmarkingLead ? 'Measuring...' : 'Measure & Apply'}
+                            </button>
+                          </div>
                         </div>
+                        {benchmarkSummary && (
+                          <p
+                            data-testid="benchmark-summary"
+                            className="font-mono text-[10px] text-emerald-300"
+                          >
+                            {benchmarkSummary}
+                          </p>
+                        )}
                       </div>
                       {duplicateScheduledTask && (
                         <div className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200">

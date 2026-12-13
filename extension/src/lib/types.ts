@@ -25,6 +25,9 @@ export interface Hall {
   venueId: string;
   name: LocalizedText;
   totalSeats?: number;
+  capacity?: number;
+  tier?: string;
+  hallType?: string;
 }
 
 export interface Movie {
@@ -83,6 +86,22 @@ export interface Seat {
   onlineHold?: boolean;
 }
 
+export interface SeatMapOrientation {
+  reverseRowOrder?: boolean;
+  reverseColumnOrder?: boolean;
+}
+
+export interface SeatMapAisleLayout {
+  aislesAreAuthoritative?: boolean;
+  aisleAfterRows?: string[];
+  aisleAfterColumns?: number[];
+}
+
+export interface SeatSectionBand {
+  name: string;
+  rows: string[];
+}
+
 export interface AvailabilityResponse {
   showId: string;
   totalSeats: number;
@@ -90,6 +109,9 @@ export interface AvailabilityResponse {
   lockedSeats: number;
   bookedSeats: number;
   seats: Seat[];
+  orientation?: SeatMapOrientation;
+  aisleLayout?: SeatMapAisleLayout;
+  sectionBands?: SeatSectionBand[];
 }
 
 export type SeatZone = 'middle' | 'back' | 'front' | 'any';
@@ -186,6 +208,7 @@ export interface BookingPreferences {
   allowNonContiguous: boolean;
   maxTotalBdt: number;
   manualSeatIds: string[];
+  secondarySeatIds?: string[];
   phone: string;
   paymentMethod: PaymentMethod;
   autoClickPay: boolean;
@@ -195,6 +218,7 @@ export interface BookingPreferences {
   autoSyncEnabled: boolean;
   scheduledLaunchAt: string; // datetime-local string or empty
   prewarmSeconds: number; // default 30s
+  preFireLeadMs?: number; // default 350ms before SC server time
   burstMode: boolean;
   forceDomMode?: boolean;
   titleKeyword?: string; // upcoming-title fallback keyword
@@ -278,6 +302,7 @@ export type ExtensionMessage =
       payload: {
         showId: string;
         seatIds: string[];
+        secondarySeatIds?: string[];
         phone: string;
         paymentMethod: PaymentMethod;
         autoClickPay: boolean;

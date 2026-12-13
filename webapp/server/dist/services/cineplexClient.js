@@ -8,9 +8,11 @@ export function getServerNowMs() {
 }
 export class CineplexApiError extends Error {
     status;
-    constructor(message, status) {
+    code;
+    constructor(message, status, code) {
         super(message);
         this.status = status;
+        this.code = code;
         this.name = 'CineplexApiError';
     }
 }
@@ -112,7 +114,16 @@ async function fetchJson(url, init) {
             const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
             if (!res.ok) {
                 const text = await res.text().catch(() => '');
-                const apiErr = new CineplexApiError(`API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`, res.status);
+                let errCode;
+                try {
+                    const parsed = JSON.parse(text);
+                    if (typeof parsed?.code === 'string')
+                        errCode = parsed.code;
+                }
+                catch {
+                    // ignore non-JSON error body
+                }
+                const apiErr = new CineplexApiError(`API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`, res.status, errCode);
                 const retryable = res.status === 429 || res.status >= 500;
                 if (retryable && attempt < maxAttempts) {
                     lastErr = apiErr;
@@ -455,7 +466,11 @@ export async function releaseSeats(params) {
     });
     return { count: data.count ?? params.seatIds.length };
 }
+let cachedCheckoutActionHash = null;
 async function discoverCheckoutActionHash(cookieHeader) {
+    if (cachedCheckoutActionHash && Date.now() - cachedCheckoutActionHash.at < 30 * 60_000) {
+        return cachedCheckoutActionHash.hash;
+    }
     try {
         const htmlRes = await fetch(`${SITE_BASE}/checkout?lang=en`, {
             headers: { Cookie: cookieHeader, Accept: 'text/html' },
@@ -471,21 +486,31 @@ async function discoverCheckoutActionHash(cookieHeader) {
             if (!jsText.includes('createServerReference'))
                 continue;
             const directMatch = /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startDirectPayment"/.exec(jsText);
-            if (directMatch)
+            if (directMatch) {
+                cachedCheckoutActionHash = { hash: directMatch[1], at: Date.now() };
                 return directMatch[1];
+            }
         }
         for (const jsText of chunks) {
             if (!jsText.includes('createServerReference'))
                 continue;
             const tenantMatch = /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startTenantPayment"/.exec(jsText);
-            if (tenantMatch)
+            if (tenantMatch) {
+                cachedCheckoutActionHash = { hash: tenantMatch[1], at: Date.now() };
                 return tenantMatch[1];
+            }
         }
     }
     catch {
         // fallback below
     }
-    return FALLBACK_PAYMENT_ACTION_HASH;
+    return cachedCheckoutActionHash?.hash ?? FALLBACK_PAYMENT_ACTION_HASH;
+}
+export async function warmCheckoutActionHash(kcSessionCookie) {
+    const cookieVal = normalizeKcCookieValue(kcSessionCookie);
+    if (!cookieVal)
+        return;
+    await discoverCheckoutActionHash(`__Host-kc_session=${cookieVal}; kc_hint=1`).catch(() => null);
 }
 export async function initiateCheckoutPayment(params) {
     const cookieVal = normalizeKcCookieValue(params.kcSessionCookie);

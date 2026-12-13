@@ -34,8 +34,10 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  benchmarkKiCholeLatency,
   fetchActiveMovies,
   fetchHalls,
+  fetchHoldPolicy,
   fetchScheduleWindow,
   fetchShowAvailability,
   fetchShows,
@@ -132,6 +134,7 @@ const DEFAULT_PREFS: BookingPreferences = {
   autoSyncEnabled: true,
   scheduledLaunchAt: '',
   prewarmSeconds: 30,
+  preFireLeadMs: 350,
   burstMode: true,
   forceDomMode: false,
 };
@@ -211,6 +214,23 @@ export function App() {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [showSeatMap, setShowSeatMap] = useState(false);
+  const [activeChoiceTab, setActiveChoiceTab] = useState<'primary' | 'secondary'>('primary');
+  const [seatMapAutoRefresh, setSeatMapAutoRefresh] = useState(false);
+  const [holdPolicy, setHoldPolicy] = useState<{
+    turnstileRequired: boolean;
+    highDemand?: boolean;
+  } | null>(null);
+  const [relockingNext, setRelockingNext] = useState(false);
+  const [benchmarkingLead, setBenchmarkingLead] = useState(false);
+  const [benchmarkSummary, setBenchmarkSummary] = useState<string | null>(null);
+  const [pendingScheduleConfirm, setPendingScheduleConfirm] = useState<{
+    targetMs: number;
+    prewarmSec: number;
+    leadMs: number;
+  } | null>(null);
+  const [notifications, setNotifications] = useState<
+    Array<{ id: string; level: 'info' | 'success' | 'warn' | 'error'; message: string; time: string }>
+  >([]);
   const [showLogs, setShowLogs] = useState(false);
   const [logs, setLogs] = useState<ActivityLogEntry[]>([]);
   const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
@@ -231,15 +251,18 @@ export function App() {
   }, [prefs]);
 
   const addLog = useCallback((level: ActivityLogEntry['level'], message: string) => {
+    const time = new Date().toLocaleTimeString('en-US', { hour12: false });
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     setLogs((prev) => [
-      {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: new Date().toLocaleTimeString('en-US', { hour12: false }),
-        level,
-        message,
-      },
+      { id, timestamp: time, level, message },
       ...prev.slice(0, 39),
     ]);
+    if (level === 'success' || level === 'warn') {
+      setNotifications((prev) => [{ id, level, message, time }, ...prev].slice(0, 4));
+      window.setTimeout(() => {
+        setNotifications((prev) => prev.filter((n) => n.id !== id));
+      }, 8000);
+    }
   }, []);
 
   const reportError = useCallback(
@@ -742,13 +765,103 @@ export function App() {
     [showsForDate, prefs.showId]
   );
 
+  const liveShowsOnSelectedDate = useMemo(() => {
+    return showsForMovieAndBranch.filter(
+      (s) => isShowBookable(s) && (!prefs.date || s.date === prefs.date)
+    );
+  }, [showsForMovieAndBranch, prefs.date]);
+
+  const hallLiveStatsMap = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        countOnDate: number;
+        formatsOnDate: string[];
+        countAnyDate: number;
+      }
+    >();
+    const ensure = (hId: string) => {
+      let e = map.get(hId);
+      if (!e) {
+        e = { countOnDate: 0, formatsOnDate: [], countAnyDate: 0 };
+        map.set(hId, e);
+      }
+      return e;
+    };
+    for (const s of showsForMovieAndBranch) {
+      if (!s.hallId || !isShowBookable(s)) continue;
+      ensure(s.hallId).countAnyDate += 1;
+    }
+    for (const s of liveShowsOnSelectedDate) {
+      if (!s.hallId) continue;
+      const e = ensure(s.hallId);
+      e.countOnDate += 1;
+      const fmt = s.format?.toUpperCase();
+      if (fmt && !e.formatsOnDate.includes(fmt)) e.formatsOnDate.push(fmt);
+    }
+    return map;
+  }, [showsForMovieAndBranch, liveShowsOnSelectedDate]);
+
+  const hasLiveFilterMismatch = liveShowsOnSelectedDate.length > 0 && showsForDate.length === 0;
+
+  const blueprintShow = useMemo(() => {
+    if (selectedShow || hasLiveFilterMismatch) return null;
+    if (prefs.hallFilter) {
+      const sameHall = shows.find((s) => s.hallId === prefs.hallFilter);
+      if (sameHall) return sameHall;
+    }
+    if (showsForMovieAndBranch.length > 0) return showsForMovieAndBranch[0];
+    if (prefs.venueId) return shows.find((s) => s.venueId === prefs.venueId) ?? null;
+    return null;
+  }, [selectedShow, hasLiveFilterMismatch, prefs.hallFilter, shows, showsForMovieAndBranch, prefs.venueId]);
+
+  const effectiveMapShow = selectedShow ?? blueprintShow;
+  const isBlueprintMap = !selectedShow && Boolean(blueprintShow);
+
+  const displaySeats = useMemo(() => {
+    const raw = availability?.seats ?? [];
+    if (!isBlueprintMap) return raw;
+    return raw.map((s) => ({ ...s, status: 'Available' as const, onlineLocked: false }));
+  }, [availability?.seats, isBlueprintMap]);
+
+  const activeHall = useMemo(() => {
+    const targetId = effectiveMapShow?.hallId || prefs.hallFilter;
+    if (!targetId) return null;
+    return halls.find((h) => h.id === targetId) ?? null;
+  }, [halls, effectiveMapShow?.hallId, prefs.hallFilter]);
+
   useEffect(() => {
-    if (prefs.showId) {
-      void refreshAvailability(prefs.showId);
+    const targetShowId = effectiveMapShow?.id ?? '';
+    if (targetShowId) {
+      void refreshAvailability(targetShowId);
     } else {
       setAvailability(null);
     }
-  }, [prefs.showId, refreshAvailability]);
+  }, [effectiveMapShow?.id, refreshAvailability]);
+
+  useEffect(() => {
+    if (!selectedShow?.id) {
+      setHoldPolicy(null);
+      return;
+    }
+    let cancelled = false;
+    void fetchHoldPolicy(selectedShow.id).then((res) => {
+      if (!cancelled) setHoldPolicy(res);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedShow?.id]);
+
+  useEffect(() => {
+    if (!seatMapAutoRefresh || !effectiveMapShow?.id || isBlueprintMap || !showSeatMap) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      void refreshAvailability(effectiveMapShow.id);
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [seatMapAutoRefresh, effectiveMapShow?.id, isBlueprintMap, showSeatMap, refreshAvailability]);
 
   const seatPreview = useMemo(() => {
     if (!availability || !selectedShow) return null;
@@ -759,6 +872,7 @@ export function App() {
       category: prefs.category,
       zone: prefs.zone,
       manualSeatIds: prefs.manualSeatIds,
+      secondarySeatIds: prefs.secondarySeatIds,
       fallbackToAnyCategory: prefs.fallbackToAnyCategory,
       allowNonContiguous: prefs.allowNonContiguous,
       allowSplitWithConfirm: !prefs.allowNonContiguous,
@@ -770,6 +884,7 @@ export function App() {
     prefs.category,
     prefs.zone,
     prefs.manualSeatIds,
+    prefs.secondarySeatIds,
     prefs.fallbackToAnyCategory,
     prefs.allowNonContiguous,
   ]);
@@ -800,11 +915,31 @@ export function App() {
 
   const handleToggleManualSeat = (seatId: string) => {
     setPrefs((p) => {
-      const exists = p.manualSeatIds.includes(seatId);
-      const next = exists
-        ? p.manualSeatIds.filter((id) => id !== seatId)
-        : [...p.manualSeatIds, seatId].slice(0, MAX_SEATS_PER_BOOKING);
-      return { ...p, manualSeatIds: next };
+      if (activeChoiceTab === 'primary') {
+        const nextSec = (p.secondarySeatIds ?? []).filter((id) => id !== seatId);
+        const exists = p.manualSeatIds.includes(seatId);
+        const next = exists
+          ? p.manualSeatIds.filter((id) => id !== seatId)
+          : [...p.manualSeatIds, seatId].slice(0, MAX_SEATS_PER_BOOKING);
+        return {
+          ...p,
+          manualSeatIds: next,
+          secondarySeatIds: nextSec,
+          seatCount: Math.max(1, next.length),
+        };
+      }
+      const nextPri = p.manualSeatIds.filter((id) => id !== seatId);
+      const curSec = p.secondarySeatIds ?? [];
+      const exists = curSec.includes(seatId);
+      const nextSec = exists
+        ? curSec.filter((id) => id !== seatId)
+        : [...curSec, seatId].slice(0, MAX_SEATS_PER_BOOKING);
+      return {
+        ...p,
+        manualSeatIds: nextPri,
+        secondarySeatIds: nextSec,
+        seatCount: nextPri.length === 0 ? Math.max(1, nextSec.length) : p.seatCount,
+      };
     });
   };
 
@@ -907,10 +1042,11 @@ export function App() {
       const res = await triggerBooking({
         showId: selectedShow.id,
         seatIds: seatPreview.seatIds,
+        secondarySeatIds: prefs.secondarySeatIds,
         phone: trimmedPhone,
         paymentMethod: prefs.paymentMethod,
         autoClickPay: prefs.autoClickPay,
-        forceDomMode: prefs.forceDomMode ?? false,
+        forceDomMode: Boolean(prefs.forceDomMode || holdPolicy?.turnstileRequired),
         maxTotalPaisa: maxTotalPaisa > 0 ? maxTotalPaisa : undefined,
         requireConfirmBeforeCheckout: Boolean(seatPreview.requiresConfirmation),
         retryOptions: {
@@ -1003,6 +1139,87 @@ export function App() {
       );
     } finally {
       setSwitchingToCard(false);
+    }
+  };
+
+  const handleRelockNext = async () => {
+    if (!activeHold || !selectedShow) {
+      reportError('No Active Hold', 'Lock seats first before re-locking next best seats.');
+      return;
+    }
+    setRelockingNext(true);
+    try {
+      const rejected = new Set(activeHold.seatIds.map((s) => s.toUpperCase()));
+      const rel = await triggerReleaseHold({
+        showId: activeHold.showId,
+        ticketId: activeHold.ticketId,
+        seatIds: activeHold.seatIds,
+      });
+      if (!rel.ok) {
+        reportError('Release Failed', rel.error ?? 'Could not release old seats.');
+        return;
+      }
+      addLog('warn', `Seat released (${activeHold.seatIds.join(', ')}) — finding next best...`);
+      setActiveHold(null);
+      setPaymentHandoff(null);
+      void clearPaymentHandoff();
+
+      const freshAvail = await fetchShowAvailability(selectedShow.id);
+      setAvailability(freshAvail);
+      const remaining = freshAvail.seats.filter((s) => !rejected.has(s.seatId.toUpperCase()));
+      const nextPick = selectOptimalSeats({
+        seats: remaining,
+        pricing: selectedShow.pricing,
+        count: prefs.seatCount,
+        category: prefs.category,
+        zone: prefs.zone,
+        fallbackToAnyCategory: prefs.fallbackToAnyCategory,
+        allowNonContiguous: prefs.allowNonContiguous,
+        allowSplitWithConfirm: !prefs.allowNonContiguous,
+      });
+      if (!nextPick || nextPick.seatIds.length === 0) {
+        reportError('No Alternative Seats', 'Released old seats, but no other matching seats are open.');
+        return;
+      }
+      const res = await triggerBooking({
+        showId: selectedShow.id,
+        seatIds: nextPick.seatIds,
+        phone: trimmedPhone,
+        paymentMethod: prefs.paymentMethod,
+        autoClickPay: prefs.autoClickPay,
+        forceDomMode: Boolean(prefs.forceDomMode || holdPolicy?.turnstileRequired),
+        maxTotalPaisa: maxTotalPaisa > 0 ? maxTotalPaisa : undefined,
+        retryOptions: {
+          count: prefs.seatCount,
+          category: prefs.category,
+          zone: prefs.zone,
+          fallbackToAnyCategory: prefs.fallbackToAnyCategory,
+          allowNonContiguous: prefs.allowNonContiguous,
+          pricing: selectedShow.pricing,
+        },
+      });
+      if (res.ok && res.hold) {
+        setActiveHold({ ...res.hold, totalPaisa: res.hold.totalPaisa || nextPick.totalPaisa });
+        addLog('success', `Re-locked next best seats: ${res.hold.seatIds.join(', ')}`);
+      }
+    } catch (err) {
+      reportError('Re-Lock Failed', err instanceof Error ? err.message : 'Could not re-lock seats.');
+    } finally {
+      setRelockingNext(false);
+    }
+  };
+
+  const handleBenchmarkLead = async () => {
+    setBenchmarkingLead(true);
+    try {
+      const res = await benchmarkKiCholeLatency();
+      setPrefs((p) => ({ ...p, preFireLeadMs: res.recommendedLeadMs }));
+      setBenchmarkSummary(`Avg ${res.avgMs}ms (jitter ${res.jitterMs}ms) → ${res.recommendedLeadMs}ms`);
+      addLog('success', `Benchmarked latency: ${res.avgMs}ms → set ${res.recommendedLeadMs}ms lead.`);
+    } catch (err) {
+      reportError('Benchmark Failed', err instanceof Error ? err.message : 'Latency check failed.');
+    } finally {
+      setBenchmarkingLead(false);
     }
   };
 
@@ -1124,8 +1341,19 @@ export function App() {
       return;
     }
     const prewarmSec = prefs.prewarmSeconds || 30;
+    const leadMs = Math.max(0, Math.min(3000, Math.round(prefs.preFireLeadMs ?? 350)));
+    setPendingScheduleConfirm({ targetMs, prewarmSec, leadMs });
+  };
+
+  const executeConfirmedSchedule = async () => {
+    if (!pendingScheduleConfirm) return;
+    const { targetMs, prewarmSec, leadMs } = pendingScheduleConfirm;
+    setPendingScheduleConfirm(null);
     try {
-      const res = await scheduleDrop(targetMs, serverOffsetMs, prewarmSec, prefs);
+      const res = await scheduleDrop(targetMs, serverOffsetMs, prewarmSec, {
+        ...prefs,
+        preFireLeadMs: leadMs,
+      });
       if (res.ok && res.targetEpochMs) {
         setErrorAlert(null);
         setSniperActive(false);
@@ -1156,10 +1384,22 @@ export function App() {
     [venues, prefs.venueId]
   );
 
-  const hallsForBranch = useMemo(
-    () => halls.filter((h) => !prefs.venueId || h.venueId === prefs.venueId),
-    [halls, prefs.venueId]
-  );
+  const hallsForBranch = useMemo(() => {
+    const branchHalls = halls.filter((h) => !prefs.venueId || h.venueId === prefs.venueId);
+    if (liveShowsOnSelectedDate.length === 0) return branchHalls;
+    return [...branchHalls].sort((a, b) => {
+      const aActive = (hallLiveStatsMap.get(a.id)?.countOnDate ?? 0) > 0 ? 0 : 1;
+      const bActive = (hallLiveStatsMap.get(b.id)?.countOnDate ?? 0) > 0 ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      return (a.name?.en ?? a.id).localeCompare(b.name?.en ?? b.id, undefined, { numeric: true });
+    });
+  }, [halls, prefs.venueId, liveShowsOnSelectedDate.length, hallLiveStatsMap]);
+
+  const activeLiveHalls = useMemo(() => {
+    if (liveShowsOnSelectedDate.length === 0) return [];
+    return hallsForBranch.filter((h) => (hallLiveStatsMap.get(h.id)?.countOnDate ?? 0) > 0);
+  }, [liveShowsOnSelectedDate.length, hallsForBranch, hallLiveStatsMap]);
+  const suggestedActiveHall = activeLiveHalls[0] ?? null;
 
   return (
     <div className="mx-auto flex min-h-screen max-w-md flex-col bg-zinc-950 text-zinc-100">
@@ -1247,6 +1487,23 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            <span
+              data-testid="server-clock-pill"
+              title={
+                serverClockSynced
+                  ? `SC Server Clock (offset ${serverOffsetMs >= 0 ? '+' : ''}${serverOffsetMs}ms)`
+                  : 'Local Clock'
+              }
+              className="rounded-lg border border-amber-400/35 bg-zinc-900 px-1.5 py-1 font-mono text-[9.5px] font-semibold text-amber-300"
+            >
+              {serverClockSynced ? 'SC' : 'LOC'}{' '}
+              {new Date(nowMs).toLocaleTimeString('en-US', {
+                hour12: false,
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit',
+              })}
+            </span>
             <button
               type="button"
               onClick={() => setPrefs((p) => ({ ...p, autoSyncEnabled: !p.autoSyncEnabled }))}
@@ -1480,6 +1737,99 @@ export function App() {
           </div>
         )}
       </header>
+
+      {/* Top Notification Center (Triggered, Locked, Released, Re-Locked) */}
+      {notifications.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          data-testid="top-notification-center"
+          className="space-y-1.5 px-4 pt-2.5"
+        >
+          {notifications.map((n) => (
+            <div
+              key={n.id}
+              className={`flex items-start justify-between gap-2 rounded-xl border px-3 py-2 text-[11px] shadow-md ${
+                n.level === 'success'
+                  ? 'border-emerald-500/45 bg-emerald-950/85 text-emerald-100'
+                  : 'border-amber-400/45 bg-amber-950/85 text-amber-100'
+              }`}
+            >
+              <div className="min-w-0 flex-1">
+                <span className="mr-1.5 font-mono text-[9.5px] opacity-70">{n.time}</span>
+                <span className="font-medium">{n.message}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss notification"
+                onClick={() => setNotifications((prev) => prev.filter((x) => x.id !== n.id))}
+                className="shrink-0 opacity-75 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Schedule Confirmation Summary Modal */}
+      {pendingScheduleConfirm && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          data-testid="schedule-confirm-modal"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
+        >
+          <div className="w-full max-w-sm space-y-3 rounded-2xl border border-amber-400/50 bg-zinc-950 p-4 shadow-2xl">
+            <h3 className="text-sm font-bold text-white">Confirm Scheduled Drop</h3>
+            <dl className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-900/70 p-2.5 text-[11px]">
+              <div className="flex justify-between gap-2">
+                <dt className="text-zinc-400">Movie:</dt>
+                <dd className="truncate font-semibold text-white">
+                  {selectedMovie?.title.en ?? (prefs.titleKeyword || 'Selected Movie')}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-zinc-400">Branch / Hall:</dt>
+                <dd className="truncate font-semibold text-zinc-200">
+                  {currentVenue?.shortCode ?? 'Branch'} ·{' '}
+                  {activeHall?.name?.en ?? 'Any Hall'}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-zinc-400">Seats &amp; Format:</dt>
+                <dd className="font-semibold text-amber-300">
+                  {prefs.seatCount}x {prefs.category} · {prefs.preferredFormat.toUpperCase()}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-2">
+                <dt className="text-zinc-400">Launch (SC Time):</dt>
+                <dd className="font-mono text-sky-300">
+                  {new Date(pendingScheduleConfirm.targetMs).toLocaleString()} (-
+                  {pendingScheduleConfirm.leadMs}ms)
+                </dd>
+              </div>
+            </dl>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingScheduleConfirm(null)}
+                className="rounded-xl border border-zinc-700 bg-zinc-900 py-2 text-xs font-semibold text-zinc-200 hover:bg-zinc-800"
+              >
+                Back
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-schedule-btn"
+                onClick={() => void executeConfirmedSchedule()}
+                className="rounded-xl bg-amber-400 py-2 text-xs font-bold text-zinc-950 hover:bg-amber-300"
+              >
+                Confirm &amp; Arm
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Sequential 6-Step Flow */}
       <main className="flex-1 space-y-4 p-4 pb-28">
@@ -1940,11 +2290,56 @@ export function App() {
             </div>
           </div>
 
+          {/* Quick "Playing in:" Hall Pills on Live Dates */}
+          {activeLiveHalls.length > 0 && (
+            <div
+              data-testid="active-halls-pills"
+              className="flex flex-wrap items-center gap-1 rounded-xl border border-zinc-800/80 bg-zinc-950/60 px-2.5 py-1.5"
+            >
+              <span className="text-[10px] font-semibold text-zinc-400">Playing in:</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setPrefs((p) => ({ ...p, hallFilter: '', showId: '', manualSeatIds: [] }))
+                }
+                className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                  !prefs.hallFilter
+                    ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                    : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                All ({liveShowsOnSelectedDate.length})
+              </button>
+              {activeLiveHalls.map((h) => {
+                const st = hallLiveStatsMap.get(h.id);
+                const active = prefs.hallFilter === h.id;
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    onClick={() =>
+                      setPrefs((p) => ({ ...p, hallFilter: h.id, showId: '', manualSeatIds: [] }))
+                    }
+                    className={`rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition ${
+                      active
+                        ? 'border-amber-400 bg-amber-400/15 text-amber-300'
+                        : 'border-emerald-500/35 bg-emerald-950/30 text-emerald-200 hover:border-amber-400'
+                    }`}
+                  >
+                    {h.name?.en ?? h.id}
+                    {st?.formatsOnDate.length ? ` · ${st.formatsOnDate.join('/')}` : ''} (
+                    {st?.countOnDate ?? 0})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* Hall Filter + Showtime Dropdown */}
           <div className="grid grid-cols-3 gap-2">
             <div className="col-span-1 space-y-1">
               <label htmlFor="hall-filter-select" className="text-xs font-medium text-zinc-300">
-                Hall
+                Hall ({hallsForBranch.length})
               </label>
               <select
                 id="hall-filter-select"
@@ -1960,21 +2355,46 @@ export function App() {
                 className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-2 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
               >
                 <option value="">Any Hall</option>
-                {hallsForBranch.map((h) => (
-                  <option key={h.id} value={h.id}>
-                    {h.name?.en ?? h.id.slice(0, 8)}
-                  </option>
-                ))}
+                {hallsForBranch.map((h) => {
+                  const st = hallLiveStatsMap.get(h.id);
+                  const statusTag =
+                    liveShowsOnSelectedDate.length > 0
+                      ? st && st.countOnDate > 0
+                        ? ` · ${st.formatsOnDate.join('/')} (${st.countOnDate})`
+                        : ' · 0 shows'
+                      : st && st.countAnyDate > 0
+                        ? ' · Playing'
+                        : '';
+                  return (
+                    <option key={h.id} value={h.id}>
+                      {(h.name?.en ?? h.id.slice(0, 8)) + statusTag}
+                    </option>
+                  );
+                })}
               </select>
             </div>
 
             <div className="col-span-2 space-y-1">
-              <label
-                htmlFor="showtime-select"
-                className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
-              >
-                <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
-              </label>
+              <div className="flex items-center justify-between gap-1.5">
+                <label
+                  htmlFor="showtime-select"
+                  className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+                >
+                  <Clock className="h-3.5 w-3.5 text-amber-400" /> Showtime
+                </label>
+                {holdPolicy && (
+                  <span
+                    data-testid="hold-policy-badge"
+                    className={`rounded-full border px-1.5 py-0.5 font-mono text-[9px] font-bold ${
+                      holdPolicy.turnstileRequired
+                        ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                        : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                    }`}
+                  >
+                    {holdPolicy.turnstileRequired ? '🛡️ Turnstile' : '⚡ Instant API'}
+                  </span>
+                )}
+              </div>
               <select
                 id="showtime-select"
                 value={prefs.showId}
@@ -2003,6 +2423,33 @@ export function App() {
               </select>
             </div>
           </div>
+
+          {hasLiveFilterMismatch && (
+            <div
+              data-testid="hall-mismatch-banner"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/45 bg-amber-950/30 px-2.5 py-2 text-[11px] text-amber-200"
+            >
+              <span>Selected hall/filters have 0 shows on this date.</span>
+              {suggestedActiveHall && (
+                <button
+                  type="button"
+                  data-testid="switch-active-hall-btn"
+                  onClick={() =>
+                    setPrefs((p) => ({
+                      ...p,
+                      hallFilter: suggestedActiveHall.id,
+                      preferredFormat: 'any',
+                      timeWindow: 'any',
+                      showId: '',
+                    }))
+                  }
+                  className="rounded-lg bg-amber-400 px-2 py-1 text-[10px] font-bold text-zinc-950 hover:bg-amber-300"
+                >
+                  Switch to {suggestedActiveHall.name?.en ?? 'Active Hall'}
+                </button>
+              )}
+            </div>
+          )}
         </section>
 
         {/* STEP 3 — Seats & Mini Map */}
@@ -2126,15 +2573,31 @@ export function App() {
             {showSeatMap ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
           </button>
 
-          {showSeatMap && (
+          {showSeatMap && effectiveMapShow && (
             <MiniSeatMap
-              seats={availability?.seats ?? []}
-              pricing={selectedShow?.pricing ?? []}
+              seats={displaySeats}
+              pricing={effectiveMapShow.pricing}
               selectedCategory={prefs.category}
               manualSeatIds={prefs.manualSeatIds}
+              secondarySeatIds={prefs.secondarySeatIds ?? []}
+              activeChoiceTab={activeChoiceTab}
+              onChangeChoiceTab={setActiveChoiceTab}
+              seatCount={prefs.seatCount}
               autoPreviewSeatIds={seatPreview?.seatIds ?? []}
               onToggleSeat={handleToggleManualSeat}
-              onClearManual={() => setPrefs((p) => ({ ...p, manualSeatIds: [] }))}
+              onClearManual={() =>
+                setPrefs((p) => ({ ...p, manualSeatIds: [], secondarySeatIds: [], seatCount: 1 }))
+              }
+              onRefresh={() => void refreshAvailability(effectiveMapShow.id)}
+              autoRefresh={seatMapAutoRefresh}
+              onToggleAutoRefresh={setSeatMapAutoRefresh}
+              loading={loadingSeats}
+              orientation={availability?.orientation}
+              aisleLayout={availability?.aisleLayout}
+              sectionBands={availability?.sectionBands}
+              hallTier={activeHall?.tier ?? activeHall?.hallType}
+              isBlueprintMode={isBlueprintMap}
+              blueprintHallLabel={activeHall?.name?.en}
             />
           )}
 
@@ -2366,8 +2829,10 @@ export function App() {
               handoff={paymentHandoff}
               nowMs={nowMs}
               switchingToCard={switchingToCard}
+              relocking={relockingNext}
               onFocusTab={() => void focusTab(paymentHandoff.tabId, paymentHandoff.url)}
               onSwitchToCard={() => void handleSwitchQrToCard()}
+              onRelockNext={() => void handleRelockNext()}
               onConfirmOwnerReceipt={() => void handleConfirmOwnerReceipt()}
               onDismiss={() => {
                 setPaymentHandoff(null);
@@ -2523,6 +2988,47 @@ export function App() {
                   <option value={45}>45s before</option>
                   <option value={60}>60s before</option>
                 </select>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="pre-fire-lead-input" className="text-[11px] font-medium text-zinc-300">
+                    Server-Time Pre-Fire Lead (ms)
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      id="pre-fire-lead-input"
+                      data-testid="pre-fire-lead-input"
+                      type="number"
+                      min={0}
+                      max={3000}
+                      step={50}
+                      disabled={Boolean(scheduledTargetMs)}
+                      value={prefs.preFireLeadMs ?? 350}
+                      onChange={(e) =>
+                        setPrefs((p) => ({
+                          ...p,
+                          preFireLeadMs: Math.max(0, Math.min(3000, Number(e.target.value) || 0)),
+                        }))
+                      }
+                      className="w-16 rounded-lg border border-sky-500/40 bg-zinc-950 px-1.5 py-1 font-mono text-[11px] text-sky-200 outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="button"
+                      data-testid="benchmark-lead-btn"
+                      disabled={benchmarkingLead || Boolean(scheduledTargetMs)}
+                      onClick={() => void handleBenchmarkLead()}
+                      className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-2 py-1 font-mono text-[10px] font-semibold text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-50"
+                    >
+                      {benchmarkingLead ? '...' : 'Measure'}
+                    </button>
+                  </div>
+                </div>
+                {benchmarkSummary && (
+                  <p data-testid="benchmark-summary" className="font-mono text-[9.5px] text-emerald-300">
+                    {benchmarkSummary}
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-wrap gap-1.5">

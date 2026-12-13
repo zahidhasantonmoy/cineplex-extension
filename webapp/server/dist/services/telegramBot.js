@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { cancelPaymentIntent, releaseSeats, verifyAndExchangeSession } from './cineplexClient.js';
+import { cancelPaymentIntent, fetchShows, getKiCholeClock, releaseSeats, verifyAndExchangeSession, } from './cineplexClient.js';
 import { sendTelegramMessage } from './telegram.js';
 /**
  * Lightweight two-way Telegram bot controller using getUpdates long-polling.
  * Strictly authorized to TELEGRAM_CHAT_ID only.
- * Commands: /status, /release <shortId>, /pause <shortId>, /resume <shortId>, /help
+ * Commands: /status, /readiness, /release <shortId>, /pause <shortId>, /resume <shortId>, /help
  */
 export class TelegramBotController {
     db;
@@ -95,10 +95,49 @@ export class TelegramBotController {
         if (cmd === '/help' || cmd === '/start') {
             await sendTelegramMessage(token, chatId, `🤖 <b>Star Cineplex Auto-Booker Bot</b>\n` +
                 `• <code>/status</code> — Active holds, scheduled drops &amp; session\n` +
+                `• <code>/readiness</code> — Live auth, API latency &amp; SC clock check\n` +
                 `• <code>/release &lt;id&gt;</code> — Release seat hold\n` +
                 `• <code>/pause &lt;id&gt;</code> — Pause scheduled/running task\n` +
                 `• <code>/resume &lt;id&gt;</code> — Resume paused task\n` +
                 `• Dashboard: ${this.appPublicUrl}`);
+            return;
+        }
+        if (cmd === '/readiness') {
+            const s = this.db.getSettings();
+            const t0 = Date.now();
+            const [primarySession, backupSession, showsRes] = await Promise.all([
+                verifyAndExchangeSession({
+                    kcSessionCookie: s.kcSessionCookie,
+                    manualAccessToken: s.manualAccessToken,
+                }).catch(() => null),
+                s.backupKcSessionCookie.trim()
+                    ? verifyAndExchangeSession({ kcSessionCookie: s.backupKcSessionCookie }).catch(() => null)
+                    : Promise.resolve(null),
+                fetchShows().catch(() => null),
+            ]);
+            const latencyMs = Date.now() - t0;
+            const clock = getKiCholeClock();
+            const tasks = this.db.listTasks();
+            const schedCount = tasks.filter((t) => t.status === 'scheduled' || t.status === 'running').length;
+            const heldCount = tasks.filter((t) => t.status === 'held').length;
+            const lines = [
+                `🛡️ <b>Pre-Drop Readiness Report</b>`,
+                `• Primary Auth: ${primarySession?.authState.authenticated
+                    ? `✅ ${primarySession.authState.user?.email ?? 'Active'}`
+                    : '⚠️ Expired / Missing'}`,
+                `• Backup Auth: ${!s.backupKcSessionCookie.trim()
+                    ? '➖ Not configured'
+                    : backupSession?.authState.authenticated
+                        ? `✅ ${backupSession.authState.user?.email ?? 'Active'}`
+                        : '⚠️ Expired'}`,
+                `• Ki Chole API: ${Array.isArray(showsRes)
+                    ? `✅ ${showsRes.length} live shows (${latencyMs}ms)`
+                    : '❌ Unreachable'}`,
+                `• SC Clock Sync: ${clock.synced ? `✅ Offset ${clock.offsetMs >= 0 ? '+' : ''}${clock.offsetMs}ms` : '⚠️ Not synced yet'}`,
+                `• Tasks: <b>${schedCount}</b> scheduled/running · <b>${heldCount}</b> held`,
+                `• Dashboard: ${this.appPublicUrl}`,
+            ];
+            await sendTelegramMessage(token, chatId, lines.join('\n'));
             return;
         }
         if (cmd === '/status') {

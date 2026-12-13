@@ -33,6 +33,7 @@ interface PendingCheckoutConfig {
 interface DomBookingJob {
   showId: string;
   seatIds: string[];
+  secondarySeatIds?: string[];
   count: number;
   category: string;
   zone: SeatZone;
@@ -319,21 +320,27 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
     termsCheckbox.click();
   }
 
-  // 4. Optional auto-click Pay (verify selected radio one final time before clicking!)
+  // 4. Optional auto-click Pay (verify selected radio & click Pay the exact ms React enables it!)
   if (!config.autoClickPay) return;
 
-  await new Promise((r) => setTimeout(r, 400));
   const finalRadio = findTargetRadio();
   if (finalRadio && finalRadio.getAttribute('aria-checked') !== 'true') {
     finalRadio.click();
-    await new Promise((r) => setTimeout(r, 300));
+    await waitForElement<HTMLButtonElement>(() => {
+      const el = findTargetRadio();
+      return el && el.getAttribute('aria-checked') === 'true' ? el : null;
+    }, 1500);
   }
 
-  const payButton =
-    document.querySelector<HTMLButtonElement>('button[aria-label^="Pay "]') ??
-    Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-      /^\s*Pay\s+৳/i.test(b.textContent ?? '')
-    );
+  const payButton = await waitForElement<HTMLButtonElement>(() => {
+    const b =
+      document.querySelector<HTMLButtonElement>('button[aria-label^="Pay "]') ??
+      Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((el) =>
+        /^\s*Pay\s+৳/i.test(el.textContent ?? '')
+      ) ??
+      null;
+    return b && !b.disabled ? b : null;
+  }, 3_000);
 
   if (payButton && !payButton.disabled) {
     showHud('dom', 'Submitting Checkout', 'Clicking Pay button now...', 'success');
@@ -567,6 +574,7 @@ function checkPendingCheckoutOnLoad(): void {
 async function executeBooking(payload: {
   showId: string;
   seatIds: string[];
+  secondarySeatIds?: string[];
   phone: string;
   paymentMethod: PaymentMethod;
   autoClickPay: boolean;
@@ -593,6 +601,7 @@ async function executeBooking(payload: {
     const job: DomBookingJob = {
       showId: payload.showId,
       seatIds: candidateSeats,
+      secondarySeatIds: payload.secondarySeatIds,
       count: payload.retryOptions?.count ?? candidateSeats.length,
       category: payload.retryOptions?.category ?? 'any',
       zone: payload.retryOptions?.zone ?? 'middle',
@@ -611,10 +620,16 @@ async function executeBooking(payload: {
         createdAt: Date.now(),
       } satisfies PendingCheckoutConfig)
     );
+    const alreadyOnSeats = window.location.pathname.includes(`/shows/${payload.showId}/seats`);
+    if (alreadyOnSeats) {
+      showHud('dom', 'Turbo DOM Mode', `${reason} → Running on open seat map!`, 'warn');
+      void resumeDomBookingIfPending();
+      return { ok: true, checkoutNavigated: true, domFallbackReason: reason };
+    }
     showHud('dom', 'Switching to DOM Mode', `${reason} → Opening seat map...`, 'warn');
     setTimeout(() => {
       window.location.href = `${SITE_BASE}/shows/${payload.showId}/seats`;
-    }, 120);
+    }, 30);
     return { ok: true, checkoutNavigated: true, domFallbackReason: reason };
   };
 
@@ -631,7 +646,7 @@ async function executeBooking(payload: {
   }
 
   const excludedSeats = new Set<string>();
-  const ticketId = crypto.randomUUID();
+  let ticketId = crypto.randomUUID();
 
   // FR-06: Revalidate seat availability & total price immediately before locking
   let verifiedTotalPaisa = 0;
@@ -704,6 +719,9 @@ async function executeBooking(payload: {
     }
 
     const errText = await lockRes.text().catch(() => '');
+    if (errText.includes('HOLD_TURNSTILE_REQUIRED')) {
+      return launchDomFallback('Turnstile security check required — tick Verify in browser');
+    }
     lastError = `Seat lock failed (${lockRes.status}): ${errText || 'Seats may already be taken.'}`;
 
     // Peak-traffic 429 backoff retry
@@ -755,6 +773,7 @@ async function executeBooking(payload: {
       }
       verifiedTotalPaisa = nextPick.totalPaisa;
       candidateSeats = nextPick.seatIds;
+      ticketId = crypto.randomUUID();
       continue;
     }
 
@@ -1099,6 +1118,12 @@ async function resumeDomBookingIfPending(): Promise<void> {
   let toClick: HTMLButtonElement[] = [];
   if (job.seatIds.length > 0 && job.seatIds.every((id) => availMap.has(id.toUpperCase()))) {
     toClick = job.seatIds.map((id) => availMap.get(id.toUpperCase())!);
+  } else if (
+    job.secondarySeatIds &&
+    job.secondarySeatIds.length > 0 &&
+    job.secondarySeatIds.every((id) => availMap.has(id.toUpperCase()))
+  ) {
+    toClick = job.secondarySeatIds.map((id) => availMap.get(id.toUpperCase())!);
   } else {
     toClick = availableButtons
       .filter((b) => {
@@ -1120,11 +1145,56 @@ async function resumeDomBookingIfPending(): Promise<void> {
   for (const btn of toClick) {
     const seatId = btn.getAttribute('data-seat-id') ?? '';
     clickedIds.push(seatId);
-    btn.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    btn.scrollIntoView({ block: 'nearest' });
     btn.style.outline = '2px solid #fbbf24';
     showHud('dom', `Clicking Seat ${seatId}`, `Selecting ${clickedIds.join(', ')} in DOM...`, 'info');
     btn.click();
-    await new Promise((r) => setTimeout(r, 350));
+    await new Promise((r) => setTimeout(r, 40));
+  }
+
+  // Human-in-the-loop Turnstile wait: if Cloudflare Turnstile is on /seats and unverified,
+  // alert the user clearly and wait passively for them to tick "Verify you are human" (never bypass!).
+  const turnstileNode = document.querySelector<HTMLElement>(
+    'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"][id$="_response"]'
+  );
+  if (turnstileNode && !hasTurnstileToken()) {
+    turnstileNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    void chrome.runtime.sendMessage({ type: 'FOCUS_SENDER_TAB' }).catch(() => {});
+    showHud(
+      'dom',
+      'Security Check Required',
+      `Seats ${clickedIds.join(', ')} selected! Tick "Verify you are human" — Extension will auto-click Continue & Checkout immediately.`,
+      'warn'
+    );
+    void chrome.runtime
+      .sendMessage({
+        type: 'RUNTIME_ERROR',
+        payload: {
+          title: 'Tick "Verify you are human" on /seats',
+          message: `Seats ${clickedIds.join(', ')} are selected in DOM. Complete the Turnstile checkbox on the page — auto-checkout will continue immediately.`,
+          source: 'content',
+          notify: true,
+        },
+      })
+      .catch(() => {});
+
+    const deadline = Date.now() + 90_000;
+    while (Date.now() < deadline) {
+      if (hasTurnstileToken()) {
+        showHud('dom', 'Security Check Verified!', 'Clicking Continue & proceeding to Checkout...', 'success');
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    if (!hasTurnstileToken()) {
+      reportContentError(
+        'Turnstile Timeout',
+        'Security check was not completed within 90s. Tick Verify you are human and click Continue.',
+        'content',
+        true
+      );
+      return;
+    }
   }
 
   // Wait for Continue button to become enabled, then click -> /checkout?lang=en
@@ -1149,7 +1219,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
         checkPendingCheckoutOnLoad();
         return;
       }
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 40));
     }
     reportContentError(
       'Checkout Navigation Timeout',
@@ -1182,7 +1252,7 @@ function startSpaRouteWatcher(): void {
     }
   };
   window.addEventListener('popstate', checkRoute);
-  setInterval(checkRoute, 300);
+  setInterval(checkRoute, 80);
 }
 
 handleRouteTransition();

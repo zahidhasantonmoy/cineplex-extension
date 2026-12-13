@@ -22,9 +22,17 @@ import {
   lockSeats,
   releaseSeats,
   verifyAndExchangeSession,
+  warmCheckoutActionHash,
 } from './cineplexClient.js';
 import type { EventsHub } from './eventsHub.js';
 import { sendTelegramMessage, sendTelegramQrPhoto } from './telegram.js';
+
+function isTurnstileBlockError(err: unknown): boolean {
+  return (
+    err instanceof CineplexApiError &&
+    (err.code === 'HOLD_TURNSTILE_REQUIRED' || err.message.includes('HOLD_TURNSTILE_REQUIRED'))
+  );
+}
 
 function describeTimePreference(task: BookingTask): string {
   if (task.timeWindow === 'custom') {
@@ -42,6 +50,15 @@ export class TaskScheduler {
   private activeTaskIds = new Set<string>();
   private precisionTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private clockRefreshedForTask = new Set<string>();
+  private repeatLockAlertSent = new Set<string>();
+  private urgentHoldAlertSent = new Set<string>();
+  private prewarmedCache: {
+    at: number;
+    primarySession?: Awaited<ReturnType<typeof verifyAndExchangeSession>>;
+    backupSession?: Awaited<ReturnType<typeof verifyAndExchangeSession>>;
+    venues?: Awaited<ReturnType<typeof fetchVenues>>;
+    movies?: Awaited<ReturnType<typeof fetchActiveMovies>>;
+  } | null = null;
   private lastPaymentPollByTask = new Map<string, number>();
   private lastSessionKeepAliveMs = 0;
   private sessionExpiredAlertSent = false;
@@ -85,12 +102,18 @@ export class TaskScheduler {
     }, delayMs);
   }
 
-  /** Switch to 1s burst polling around [scheduledAt - 30s, scheduledAt + 2min]. */
+  /** Switch to 300ms burst polling during first 60s of drop, 1s around scheduled window. */
   private computeNextDelayMs(): number {
     const nowMs = getServerNowMs();
     const tasks = this.db.listTasks();
     for (const t of tasks) {
-      if (t.status === 'running') return 1_000;
+      if (t.status === 'running') {
+        const refMs = t.scheduledAt ? Date.parse(t.scheduledAt) : Date.parse(t.updatedAt);
+        if (!Number.isNaN(refMs) && nowMs - refMs <= 60_000) {
+          return 300;
+        }
+        return 1_000;
+      }
       if (t.status === 'scheduled' && t.scheduledAt) {
         const target = Date.parse(t.scheduledAt);
         if (!Number.isNaN(target) && nowMs >= target - 30_000 && nowMs <= target + 120_000) {
@@ -185,14 +208,38 @@ export class TaskScheduler {
             await this.sendPreStartAlert(marked);
           }
 
-          // 2. T-15s Star Cineplex HTTP Date clock recalibration so offset is fresh right before drop
+          // 2. T-15s Pre-Warming: recalibrate SC HTTP Date clock + warm JWTs, catalog & checkout hash
           if (
             !this.clockRefreshedForTask.has(task.id) &&
             nowMs >= parsedMs - 15_000 &&
             nowMs < parsedMs
           ) {
             this.clockRefreshedForTask.add(task.id);
-            await fetchShows(task.venueId ? { venueId: task.venueId } : undefined).catch(() => null);
+            const settings = this.db.getSettings();
+            const [primarySession, backupSession, venues, movies] = await Promise.all([
+              verifyAndExchangeSession({
+                kcSessionCookie: settings.kcSessionCookie,
+                manualAccessToken: settings.manualAccessToken,
+              }).catch(() => undefined),
+              settings.backupKcSessionCookie.trim()
+                ? verifyAndExchangeSession({ kcSessionCookie: settings.backupKcSessionCookie }).catch(
+                    () => undefined
+                  )
+                : Promise.resolve(undefined),
+              fetchVenues().catch(() => undefined),
+              fetchActiveMovies().catch(() => undefined),
+              fetchShows(task.venueId ? { venueId: task.venueId } : undefined).catch(() => null),
+              settings.kcSessionCookie.trim()
+                ? warmCheckoutActionHash(settings.kcSessionCookie)
+                : Promise.resolve(),
+            ]);
+            this.prewarmedCache = {
+              at: Date.now(),
+              primarySession,
+              backupSession,
+              venues,
+              movies,
+            };
           }
 
           // 3. Millisecond-exact pre-launch trigger at [scheduledAt - preFireLeadMs] (default 350ms)
@@ -331,7 +378,7 @@ export class TaskScheduler {
       if (task.handoff) slots.push({ key: 'handoff', hold: task.handoff });
       if (task.backupHandoff) slots.push({ key: 'backupHandoff', hold: task.backupHandoff });
 
-      // Check local expiration for each slot
+      // Check local expiration & 90s urgent reminder for each slot
       const allExpired = slots.every(
         ({ hold }) => hold.expiresAt && Date.parse(hold.expiresAt) + 30_000 < nowMs
       );
@@ -344,6 +391,57 @@ export class TaskScheduler {
         });
         this.log('warn', 'HOLD_EXPIRED', `Hold expired for "${task.label}".`, task.id);
         continue;
+      }
+
+      // 30s repeat Telegram ping if hold is still awaiting payment
+      const heldSinceMs = Date.parse(task.updatedAt);
+      const primaryHold = task.handoff ?? task.backupHandoff;
+      if (
+        primaryHold &&
+        !Number.isNaN(heldSinceMs) &&
+        nowMs - heldSinceMs >= 28_000 &&
+        !this.repeatLockAlertSent.has(task.id)
+      ) {
+        this.repeatLockAlertSent.add(task.id);
+        const taskUrl = this.getTaskPageUrl(task.id);
+        await sendTelegramMessage(
+          settings.telegramBotToken,
+          settings.telegramChatId,
+          `🔔 <b>Reminder: Seats Still Held &amp; Waiting for Payment!</b>\n` +
+            `• Task: <b>${task.label}</b>\n` +
+            `• Seats: <b>${primaryHold.seatIds?.join(', ') ?? ''}</b>\n` +
+            `• Pay Link: ${primaryHold.url}\n` +
+            `• Task Page: ${taskUrl}`,
+          [
+            { label: 'Pay Now', url: primaryHold.url },
+            { label: 'Open Task Page', url: taskUrl },
+          ]
+        ).catch(() => null);
+      }
+
+      // 90s urgent Telegram reminder if payment hasn't settled yet
+      for (const { key, hold } of slots) {
+        if (!hold.expiresAt) continue;
+        const msLeft = Date.parse(hold.expiresAt) - nowMs;
+        const alertKey = `${task.id}:${key}:${hold.ticketId ?? ''}`;
+        if (msLeft > 20_000 && msLeft <= 95_000 && !this.urgentHoldAlertSent.has(alertKey)) {
+          this.urgentHoldAlertSent.add(alertKey);
+          const secsLeft = Math.max(1, Math.round(msLeft / 1000));
+          const taskUrl = this.getTaskPageUrl(task.id);
+          await sendTelegramMessage(
+            settings.telegramBotToken,
+            settings.telegramChatId,
+            `⏳ <b>Hurry — ~${secsLeft}s Left to Pay!</b>\n` +
+              `• Task: <b>${task.label}</b>\n` +
+              `• Seats: <b>${hold.seatIds?.join(', ') ?? ''}</b>\n` +
+              `• Pay Link: ${hold.url}\n` +
+              `• Task Page: ${taskUrl}`,
+            [
+              { label: 'Pay Now', url: hold.url },
+              { label: 'Open Task Page', url: taskUrl },
+            ]
+          ).catch(() => null);
+        }
       }
 
       for (const { key, hold } of slots) {
@@ -512,20 +610,28 @@ export class TaskScheduler {
 
   private async executeBookingTaskInner(task: BookingTask): Promise<void> {
     const settings = this.db.getSettings();
+    const warmValid =
+      this.prewarmedCache !== null && Date.now() - this.prewarmedCache.at < 60_000;
     let activeAccount: 'primary' | 'backup' = 'primary';
     let activeCookie = settings.kcSessionCookie;
-    let session = await verifyAndExchangeSession({
-      kcSessionCookie: settings.kcSessionCookie,
-      manualAccessToken: settings.manualAccessToken,
-    });
+    let session =
+      warmValid && this.prewarmedCache?.primarySession
+        ? this.prewarmedCache.primarySession
+        : await verifyAndExchangeSession({
+            kcSessionCookie: settings.kcSessionCookie,
+            manualAccessToken: settings.manualAccessToken,
+          });
     this.db.updateSettings({ authState: session.authState });
     this.events.broadcast('auth_updated', session.authState);
 
     // Sequential Primary -> Backup Account Failover (strictly 1 active hold max!)
     if ((!session.authState.authenticated || !session.accessToken) && settings.backupKcSessionCookie.trim()) {
-      const backupSession = await verifyAndExchangeSession({
-        kcSessionCookie: settings.backupKcSessionCookie,
-      });
+      const backupSession =
+        warmValid && this.prewarmedCache?.backupSession
+          ? this.prewarmedCache.backupSession
+          : await verifyAndExchangeSession({
+              kcSessionCookie: settings.backupKcSessionCookie,
+            });
       this.db.updateSettings({ backupAuthState: backupSession.authState });
       if (backupSession.authState.authenticated && backupSession.accessToken) {
         activeAccount = 'backup';
@@ -554,23 +660,29 @@ export class TaskScheduler {
     }
 
     try {
-      const [shows, venues] = await Promise.all([
+      let [shows, venues] = await Promise.all([
         fetchShows(task.titleKeyword ? undefined : { movieId: task.movieId || undefined }),
-        fetchVenues().catch(() => []),
+        warmValid && this.prewarmedCache?.venues
+          ? Promise.resolve(this.prewarmedCache.venues)
+          : fetchVenues().catch(() => []),
       ]);
 
       let keywordMovieIds: string[] = [];
       let movieTitle = task.label;
+      let moviesList: Awaited<ReturnType<typeof fetchActiveMovies>> = [];
       if (task.titleKeyword?.trim() || task.movieId) {
-        const movies = await fetchActiveMovies().catch(() => []);
+        moviesList =
+          warmValid && this.prewarmedCache?.movies
+            ? this.prewarmedCache.movies
+            : await fetchActiveMovies().catch(() => []);
         if (task.titleKeyword?.trim()) {
-          keywordMovieIds = resolveKeywordMovieIds(movies, task.titleKeyword);
+          keywordMovieIds = resolveKeywordMovieIds(moviesList, task.titleKeyword);
         }
-        const matchedMovie = movies.find((m) => m.id === task.movieId);
+        const matchedMovie = moviesList.find((m) => m.id === task.movieId);
         if (matchedMovie?.title?.en) movieTitle = matchedMovie.title.en;
       }
 
-      const match = findBestShowtimeCascade({
+      const matchOptions = {
         shows,
         movieId: task.movieId,
         keywordMovieIds,
@@ -586,7 +698,24 @@ export class TaskScheduler {
         hallFilter: task.hallFilter,
         minSeats: task.seatCount,
         cascadeFallback: task.cascadeFallback,
-      });
+      };
+
+      let match = findBestShowtimeCascade(matchOptions);
+
+      // Auto-Keyword Safety Net: if Star Cineplex published a new movieId on release day, catch it by movie title!
+      if (!match && task.movieId && !task.titleKeyword?.trim() && movieTitle && movieTitle !== task.label) {
+        const cleanTitle = movieTitle.replace(/\([^)]*\)/g, '').split(':')[0]?.trim() || movieTitle;
+        const freshMovies = await fetchActiveMovies().catch(() => moviesList);
+        const autoKwIds = resolveKeywordMovieIds(freshMovies, cleanTitle);
+        if (autoKwIds.length > 0) {
+          const allShows = await fetchShows().catch(() => shows);
+          match = findBestShowtimeCascade({
+            ...matchOptions,
+            shows: allShows,
+            keywordMovieIds: autoKwIds,
+          });
+        }
+      }
 
       if (!match) {
         this.updateTask(task, {
@@ -609,9 +738,12 @@ export class TaskScheduler {
         activeAccount === 'primary' &&
         settings.backupKcSessionCookie.trim()
       ) {
-        const verifiedBackup = await verifyAndExchangeSession({
-          kcSessionCookie: settings.backupKcSessionCookie,
-        }).catch(() => null);
+        const verifiedBackup =
+          warmValid && this.prewarmedCache?.backupSession
+            ? this.prewarmedCache.backupSession
+            : await verifyAndExchangeSession({
+                kcSessionCookie: settings.backupKcSessionCookie,
+              }).catch(() => null);
         if (verifiedBackup) {
           this.db.updateSettings({ backupAuthState: verifiedBackup.authState });
           if (verifiedBackup.authState.authenticated && verifiedBackup.accessToken) {
@@ -633,84 +765,105 @@ export class TaskScheduler {
         secondaryPicks?: string[];
         excludeSeatIds?: Set<string>;
         initialAvailability: Awaited<ReturnType<typeof fetchShowAvailability>>;
+        preLockedResult?: { ticketId: string; bookingId: string; seatsLocked: string[] } | null;
       }): Promise<{ handoff: PaymentHandoff; pickReason: string }> => {
         let { availability: avail, affinityCookie: aff } = opts.initialAvailability;
-        const poolSeats = opts.excludeSeatIds?.size
-          ? avail.seats.filter((s) => !opts.excludeSeatIds!.has(s.seatId.toUpperCase()))
-          : avail.seats;
+        let lockRes: { ticketId: string; bookingId: string; seatsLocked: string[] } | null =
+          opts.preLockedResult ?? null;
+        let totalPaisa = 0;
+        let pickReason = '';
 
-        const pick = selectOptimalSeats({
-          seats: poolSeats,
-          pricing: match.show.pricing,
-          count: task.seatCount,
-          category: task.category,
-          zone: task.zone,
-          manualSeatIds: opts.primaryPicks,
-          secondarySeatIds: opts.secondaryPicks,
-          fallbackToAnyCategory: task.fallbackToAnyCategory,
-          allowNonContiguous: task.allowNonContiguous,
-          allowSplitWithConfirm: true,
-        });
-
-        if (!pick) {
-          throw new Error(`No ${task.seatCount} matching seats available`);
-        }
-        if (task.maxTotalPaisa > 0 && pick.totalPaisa > task.maxTotalPaisa) {
-          throw new Error(
-            `Seats cost ${formatBdt(pick.totalPaisa)}, above max budget ${formatBdt(task.maxTotalPaisa)}`
+        if (lockRes) {
+          const lockedUpper = new Set(lockRes.seatsLocked.map((id) => id.toUpperCase()));
+          const matchedSeats = avail.seats.filter((s) => lockedUpper.has(s.seatId.toUpperCase()));
+          const priceMap = new Map(match.show.pricing.map((p) => [p.category.toLowerCase(), p.price]));
+          const fallbackP = match.show.pricing[0]?.price ?? 0;
+          totalPaisa = matchedSeats.reduce(
+            (sum, s) => sum + (priceMap.get(s.category.toLowerCase()) ?? fallbackP),
+            0
           );
-        }
+          pickReason = `Optimistic Blind-Fire locked (${lockRes.seatsLocked.join(', ')})`;
+        } else {
+          const poolSeats = opts.excludeSeatIds?.size
+            ? avail.seats.filter((s) => !opts.excludeSeatIds!.has(s.seatId.toUpperCase()))
+            : avail.seats;
 
-        const ticketId = randomUUID();
-        const excludedSeats = new Set<string>(opts.excludeSeatIds ? Array.from(opts.excludeSeatIds) : []);
-        let candidateSeats = pick.seatIds;
-        let totalPaisa = pick.totalPaisa;
-        let pickReason = pick.reason;
-        let lockRes: { ticketId: string; bookingId: string; seatsLocked: string[] } | null = null;
+          const pick = selectOptimalSeats({
+            seats: poolSeats,
+            pricing: match.show.pricing,
+            count: task.seatCount,
+            category: task.category,
+            zone: task.zone,
+            manualSeatIds: opts.primaryPicks,
+            secondarySeatIds: opts.secondaryPicks,
+            fallbackToAnyCategory: task.fallbackToAnyCategory,
+            allowNonContiguous: task.allowNonContiguous,
+            allowSplitWithConfirm: true,
+          });
 
-        for (let attempt = 1; attempt <= 5; attempt++) {
-          try {
-            lockRes = await lockSeats({
-              showId: match.show.id,
-              seatIds: candidateSeats,
-              accessToken: opts.accessToken,
-              affinityCookie: aff,
-              ticketId,
-            });
-            break;
-          } catch (lockErr) {
-            const status = lockErr instanceof CineplexApiError ? lockErr.status : 0;
-            if (status === 429 && attempt < 5) {
-              await new Promise((r) => setTimeout(r, 400));
-              continue;
-            }
-            if ((status === 409 || status === 400) && attempt < 5) {
-              candidateSeats.forEach((s) => excludedSeats.add(s.toUpperCase()));
-              const fresh = await fetchShowAvailability(match.show.id);
-              aff = fresh.affinityCookie ?? aff;
-              const remaining = fresh.availability.seats.filter(
-                (s) => !excludedSeats.has(s.seatId.toUpperCase())
-              );
-              const nextPick = selectOptimalSeats({
-                seats: remaining,
-                pricing: match.show.pricing,
-                count: task.seatCount,
-                category: task.category,
-                zone: task.zone,
-                manualSeatIds: opts.primaryPicks,
-                secondarySeatIds: opts.secondaryPicks,
-                fallbackToAnyCategory: task.fallbackToAnyCategory,
-                allowNonContiguous: task.allowNonContiguous,
-                allowSplitWithConfirm: true,
+          if (!pick) {
+            throw new Error(`No ${task.seatCount} matching seats available`);
+          }
+          if (task.maxTotalPaisa > 0 && pick.totalPaisa > task.maxTotalPaisa) {
+            throw new Error(
+              `Seats cost ${formatBdt(pick.totalPaisa)}, above max budget ${formatBdt(task.maxTotalPaisa)}`
+            );
+          }
+
+          const excludedSeats = new Set<string>(opts.excludeSeatIds ? Array.from(opts.excludeSeatIds) : []);
+          let candidateSeats = pick.seatIds;
+          totalPaisa = pick.totalPaisa;
+          pickReason = pick.reason;
+
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            const attemptTicketId = randomUUID();
+            try {
+              lockRes = await lockSeats({
+                showId: match.show.id,
+                seatIds: candidateSeats,
+                accessToken: opts.accessToken,
+                affinityCookie: aff,
+                ticketId: attemptTicketId,
               });
-              if (!nextPick) throw lockErr;
-              if (task.maxTotalPaisa > 0 && nextPick.totalPaisa > task.maxTotalPaisa) throw lockErr;
-              candidateSeats = nextPick.seatIds;
-              totalPaisa = nextPick.totalPaisa;
-              pickReason = nextPick.reason;
-              continue;
+              break;
+            } catch (lockErr) {
+              if (isTurnstileBlockError(lockErr)) {
+                throw lockErr;
+              }
+              const status = lockErr instanceof CineplexApiError ? lockErr.status : 0;
+              if (status === 429 && attempt < 5) {
+                const jitter = 150 + Math.floor(Math.random() * 150);
+                await new Promise((r) => setTimeout(r, jitter));
+                continue;
+              }
+              if ((status === 409 || status === 400) && attempt < 5) {
+                candidateSeats.forEach((s) => excludedSeats.add(s.toUpperCase()));
+                const fresh = await fetchShowAvailability(match.show.id);
+                aff = fresh.affinityCookie ?? aff;
+                const remaining = fresh.availability.seats.filter(
+                  (s) => !excludedSeats.has(s.seatId.toUpperCase())
+                );
+                const nextPick = selectOptimalSeats({
+                  seats: remaining,
+                  pricing: match.show.pricing,
+                  count: task.seatCount,
+                  category: task.category,
+                  zone: task.zone,
+                  manualSeatIds: opts.primaryPicks,
+                  secondarySeatIds: opts.secondaryPicks,
+                  fallbackToAnyCategory: task.fallbackToAnyCategory,
+                  allowNonContiguous: task.allowNonContiguous,
+                  allowSplitWithConfirm: true,
+                });
+                if (!nextPick) throw lockErr;
+                if (task.maxTotalPaisa > 0 && nextPick.totalPaisa > task.maxTotalPaisa) throw lockErr;
+                candidateSeats = nextPick.seatIds;
+                totalPaisa = nextPick.totalPaisa;
+                pickReason = nextPick.reason;
+                continue;
+              }
+              throw lockErr;
             }
-            throw lockErr;
           }
         }
 
@@ -800,7 +953,28 @@ export class TaskScheduler {
         return { handoff, pickReason };
       };
 
-      const initialAvail = await fetchShowAvailability(match.show.id);
+      // Optimistic Blind-Fire: if 1st Choice seats are pre-selected & no budget cap blocks them,
+      // fire lockSeats(1st Choice) in parallel with fetchShowAvailability() to save 200-400ms!
+      const canBlindFirePrimary =
+        Boolean(task.manualSeatIds?.length && task.manualSeatIds.length >= task.seatCount) &&
+        task.maxTotalPaisa === 0;
+      const blindSeats = canBlindFirePrimary
+        ? task.manualSeatIds!.slice(0, task.seatCount)
+        : [];
+      const [initialAvail, blindLockResult] = await Promise.all([
+        fetchShowAvailability(match.show.id),
+        canBlindFirePrimary
+          ? lockSeats({
+              showId: match.show.id,
+              seatIds: blindSeats,
+              accessToken: session.accessToken,
+              ticketId: randomUUID(),
+            }).catch((e) => {
+              if (isTurnstileBlockError(e)) throw e;
+              return null;
+            })
+          : Promise.resolve(null),
+      ]);
 
       let primaryHandoff: PaymentHandoff | undefined;
       let backupHandoff: PaymentHandoff | undefined;
@@ -828,6 +1002,7 @@ export class TaskScheduler {
           secondaryPicks: undefined,
           excludeSeatIds: secondaryIdsSet.size > 0 ? secondaryIdsSet : undefined,
           initialAvailability: initialAvail,
+          preLockedResult: blindLockResult,
         });
 
         const backupPromise = (async () => {
@@ -887,6 +1062,15 @@ export class TaskScheduler {
         }
 
         if (!primaryHandoff) {
+          const turnstileErr =
+            pRes.status === 'rejected' && isTurnstileBlockError(pRes.reason)
+              ? pRes.reason
+              : bRes.status === 'rejected' && isTurnstileBlockError(bRes.reason)
+                ? bRes.reason
+                : null;
+          if (turnstileErr) {
+            throw turnstileErr;
+          }
           this.updateTask(task, {
             statusReason: `Both accounts waiting for ${task.seatCount} seats...`,
           });
@@ -904,6 +1088,7 @@ export class TaskScheduler {
             primaryPicks: task.manualSeatIds,
             secondaryPicks: task.secondarySeatIds,
             initialAvailability: initialAvail,
+            preLockedResult: blindLockResult,
           });
           primaryHandoff = singleRes.handoff;
           this.log(
@@ -997,6 +1182,24 @@ export class TaskScheduler {
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Booking execution failed';
+      if (isTurnstileBlockError(err)) {
+        const reason =
+          'Paused: Star Cineplex requested a Turnstile security check (HOLD_TURNSTILE_REQUIRED). Complete security verification on starcineplex.com before resuming.';
+        this.log('warn', 'TURNSTILE_REQUIRED', reason, task.id);
+        this.emitError(
+          'scheduler',
+          'HOLD_TURNSTILE_REQUIRED',
+          `Task "${task.label}" paused — Security check required`,
+          reason
+        );
+        this.updateTask(task, { status: 'paused', statusReason: reason, lastError: msg });
+        await sendTelegramMessage(
+          settings.telegramBotToken,
+          settings.telegramChatId,
+          `🛡️ <b>Security Check Required (Task Paused)</b>\nTask <b>${task.label}</b> was paused because Star Cineplex returned <code>HOLD_TURNSTILE_REQUIRED</code>.\nOpen starcineplex.com to complete the security check, refresh your cookie if needed, then resume.`
+        ).catch(() => null);
+        return;
+      }
       this.log('error', 'EXEC_ERROR', msg, task.id);
       this.emitError('scheduler', 'EXEC_ERROR', `Task "${task.label}" execution error`, msg);
       this.updateTask(task, { statusReason: `Retrying after error: ${msg}`, lastError: msg });

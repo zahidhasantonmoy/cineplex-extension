@@ -67,8 +67,9 @@ export function TelegramConfigCard({ settings, testing, onTest }: TelegramConfig
           {settings?.appPublicUrl || 'http://localhost:4100'}
         </p>
         <p className="text-[10px] text-zinc-400">
-          Two-way Telegram bot commands active: <code>/status</code>, <code>/release</code>,{' '}
-          <code>/pause &lt;id&gt;</code>, <code>/resume &lt;id&gt;</code>, <code>/help</code>.
+          Two-way Telegram bot commands active: <code>/status</code>, <code>/readiness</code>,{' '}
+          <code>/release</code>, <code>/pause &lt;id&gt;</code>, <code>/resume &lt;id&gt;</code>,{' '}
+          <code>/help</code>.
         </p>
       </div>
 

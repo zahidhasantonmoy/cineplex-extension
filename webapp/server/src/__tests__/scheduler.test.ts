@@ -10,6 +10,7 @@ import type { Seat, Showtime } from '../core/types.js';
 import { AppDatabase } from '../db.js';
 import { signAppSessionToken, verifyAppLogin, verifyAppSessionToken } from '../services/appAuth.js';
 import { EventsHub } from '../services/eventsHub.js';
+import { CineplexApiError } from '../services/cineplexClient.js';
 import { TaskScheduler } from '../services/scheduler.js';
 
 describe('VPS server core logic', () => {
@@ -453,5 +454,11 @@ describe('VPS server core logic', () => {
     });
     assert.equal(cascaded?.show.id, 's-vip');
     assert.equal(cascaded?.tier, 'tier2-primary-any-time');
+  });
+
+  it('preserves structured upstream error code on CineplexApiError (e.g. HOLD_TURNSTILE_REQUIRED)', () => {
+    const err = new CineplexApiError('API 400: Turnstile required', 400, 'HOLD_TURNSTILE_REQUIRED');
+    assert.equal(err.status, 400);
+    assert.equal(err.code, 'HOLD_TURNSTILE_REQUIRED');
   });
 });

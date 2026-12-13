@@ -233,7 +233,7 @@ async function main() {
                 label: 'Telegram Alerts & Bot Commands',
                 ok: Boolean(s.telegramBotToken.trim() && s.telegramChatId.trim()),
                 detail: s.telegramBotToken.trim() && s.telegramChatId.trim()
-                    ? 'Configured (.env) · /status /release /pause /resume active'
+                    ? 'Configured (.env) · /status /readiness /release /pause /resume active'
                     : 'Not configured — add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in webapp/.env',
             },
             {
@@ -258,6 +258,31 @@ async function main() {
             apiLatencyMs,
             checkedAt: new Date().toISOString(),
             items,
+        };
+    });
+    app.post('/api/system/benchmark', async () => {
+        const samples = [];
+        for (let i = 0; i < 3; i++) {
+            const t0 = Date.now();
+            await fetch('https://api.kichole.com/catalog/api/venues', {
+                method: 'GET',
+                headers: { Accept: 'application/json' },
+            }).catch(() => null);
+            samples.push(Math.max(1, Date.now() - t0));
+        }
+        const minMs = Math.min(...samples);
+        const maxMs = Math.max(...samples);
+        const avgMs = Math.round(samples.reduce((a, b) => a + b, 0) / samples.length);
+        const jitterMs = Math.max(0, maxMs - minMs);
+        const recommendedLeadMs = Math.max(100, Math.min(1500, Math.round(avgMs / 2 + jitterMs + 80)));
+        return {
+            samples,
+            minMs,
+            avgMs,
+            maxMs,
+            jitterMs,
+            recommendedLeadMs,
+            checkedAt: new Date().toISOString(),
         };
     });
     // --- Settings & Star Cineplex Session Token ---

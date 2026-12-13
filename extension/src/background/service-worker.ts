@@ -459,10 +459,11 @@ async function armScheduleAlarms(sched: ScheduledDropState): Promise<void> {
     if (!auth.authenticated) {
       await triggerReauthFlow('Drop launching soon & session expired — please Sign In!');
     }
+    const leadMs = Math.max(0, Math.min(3000, Math.round(sched.prefs.preFireLeadMs ?? 350)));
     precisionLaunchTimerId = setTimeout(() => {
       precisionLaunchTimerId = null;
       void triggerScheduledLaunch();
-    }, Math.max(0, localLaunchAt - Date.now()));
+    }, Math.max(0, localLaunchAt - leadMs - Date.now()));
   }
 
   await chrome.alarms.create(LAUNCH_ALARM_NAME, { when: localLaunchAt });
@@ -1404,6 +1405,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         })
       );
     return true;
+  }
+
+  if (message?.type === 'FOCUS_SENDER_TAB') {
+    if (sender.tab?.id !== undefined) {
+      void chrome.tabs.update(sender.tab.id, { active: true }).catch(() => {});
+      if (sender.tab.windowId !== undefined) {
+        void chrome.windows.update(sender.tab.windowId, { focused: true }).catch(() => {});
+      }
+    }
+    sendResponse({ ok: true });
+    return false;
   }
 
   if (message?.type === 'OPEN_OR_FOCUS_SITE') {

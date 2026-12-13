@@ -1,6 +1,17 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { ArrowLeftRight, Check, CheckCircle2, Copy, CreditCard, ExternalLink, Loader2, QrCode, X } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  CreditCard,
+  ExternalLink,
+  Loader2,
+  QrCode,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import type { PaymentHandoffState } from '../../lib/types';
 import { formatBdt } from '../../lib/validators';
 
@@ -8,8 +19,10 @@ interface PaymentHandoffCardProps {
   handoff: PaymentHandoffState;
   nowMs: number;
   switchingToCard?: boolean;
+  relocking?: boolean;
   onFocusTab: () => void;
   onSwitchToCard?: () => void;
+  onRelockNext?: () => void;
   onConfirmOwnerReceipt?: () => void;
   onDismiss: () => void;
 }
@@ -28,8 +41,10 @@ export function PaymentHandoffCard({
   handoff,
   nowMs,
   switchingToCard = false,
+  relocking = false,
   onFocusTab,
   onSwitchToCard,
+  onRelockNext,
   onConfirmOwnerReceipt,
   onDismiss,
 }: PaymentHandoffCardProps) {
@@ -172,6 +187,20 @@ export function PaymentHandoffCard({
             <ArrowLeftRight className="h-3.5 w-3.5" />
           )}
           Switch to Card (Keep 10m Seat Hold)
+        </button>
+      )}
+
+      {/* Release current hold & lock next best available seats */}
+      {!isSettled && onRelockNext && (
+        <button
+          type="button"
+          data-testid="relock-next-btn"
+          disabled={relocking || switchingToCard}
+          onClick={onRelockNext}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-sky-500/40 bg-sky-950/30 px-3 py-2 text-xs font-semibold text-sky-200 transition hover:bg-sky-900/40 disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${relocking ? 'animate-spin' : ''}`} />
+          {relocking ? 'Releasing & Re-Locking Next Best...' : 'Release & Re-Lock Next Best Seats'}
         </button>
       )}
 

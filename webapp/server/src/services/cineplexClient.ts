@@ -25,7 +25,8 @@ export function getServerNowMs(): number {
 export class CineplexApiError extends Error {
   constructor(
     message: string,
-    public readonly status: number
+    public readonly status: number,
+    public readonly code?: string
   ) {
     super(message);
     this.name = 'CineplexApiError';
@@ -141,9 +142,17 @@ async function fetchJson<T>(
       const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
       if (!res.ok) {
         const text = await res.text().catch(() => '');
+        let errCode: string | undefined;
+        try {
+          const parsed = JSON.parse(text) as { code?: unknown };
+          if (typeof parsed?.code === 'string') errCode = parsed.code;
+        } catch {
+          // ignore non-JSON error body
+        }
         const apiErr = new CineplexApiError(
           `API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`,
-          res.status
+          res.status,
+          errCode
         );
         const retryable = res.status === 429 || res.status >= 500;
         if (retryable && attempt < maxAttempts) {
@@ -559,7 +568,12 @@ export async function releaseSeats(params: {
   return { count: data.count ?? params.seatIds.length };
 }
 
+let cachedCheckoutActionHash: { hash: string; at: number } | null = null;
+
 async function discoverCheckoutActionHash(cookieHeader: string): Promise<string> {
+  if (cachedCheckoutActionHash && Date.now() - cachedCheckoutActionHash.at < 30 * 60_000) {
+    return cachedCheckoutActionHash.hash;
+  }
   try {
     const htmlRes = await fetch(`${SITE_BASE}/checkout?lang=en`, {
       headers: { Cookie: cookieHeader, Accept: 'text/html' },
@@ -589,7 +603,10 @@ async function discoverCheckoutActionHash(cookieHeader: string): Promise<string>
         /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startDirectPayment"/.exec(
           jsText
         );
-      if (directMatch) return directMatch[1];
+      if (directMatch) {
+        cachedCheckoutActionHash = { hash: directMatch[1], at: Date.now() };
+        return directMatch[1];
+      }
     }
 
     for (const jsText of chunks) {
@@ -598,12 +615,21 @@ async function discoverCheckoutActionHash(cookieHeader: string): Promise<string>
         /createServerReference\)\("([0-9a-f]{40,42})"[^;]{0,160}"startTenantPayment"/.exec(
           jsText
         );
-      if (tenantMatch) return tenantMatch[1];
+      if (tenantMatch) {
+        cachedCheckoutActionHash = { hash: tenantMatch[1], at: Date.now() };
+        return tenantMatch[1];
+      }
     }
   } catch {
     // fallback below
   }
-  return FALLBACK_PAYMENT_ACTION_HASH;
+  return cachedCheckoutActionHash?.hash ?? FALLBACK_PAYMENT_ACTION_HASH;
+}
+
+export async function warmCheckoutActionHash(kcSessionCookie: string): Promise<void> {
+  const cookieVal = normalizeKcCookieValue(kcSessionCookie);
+  if (!cookieVal) return;
+  await discoverCheckoutActionHash(`__Host-kc_session=${cookieVal}; kc_hint=1`).catch(() => null);
 }
 
 export async function initiateCheckoutPayment(params: {

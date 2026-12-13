@@ -32,6 +32,26 @@ export function getServerNowMs(): number {
   return Date.now() + lastServerOffsetMs;
 }
 
+export async function benchmarkKiCholeLatency(
+  fetchFn: typeof fetch = fetch
+): Promise<{ avgMs: number; jitterMs: number; recommendedLeadMs: number }> {
+  const samples: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const t0 = Date.now();
+    await fetchFn(`${getApiBase()}/catalog/api/venues`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    }).catch(() => null);
+    samples.push(Math.max(1, Date.now() - t0));
+  }
+  const minMs = Math.min(...samples);
+  const maxMs = Math.max(...samples);
+  const avgMs = Math.round(samples.reduce((a, b) => a + b, 0) / samples.length);
+  const jitterMs = Math.max(0, maxMs - minMs);
+  const recommendedLeadMs = Math.max(100, Math.min(1500, Math.round(avgMs / 2 + jitterMs + 80)));
+  return { avgMs, jitterMs, recommendedLeadMs };
+}
+
 export function computeServerOffsetFromHeader(
   dateHeader: string | null,
   reqStartMs: number,
@@ -229,6 +249,25 @@ export async function fetchScheduleWindow(
     `${getApiBase()}/ticketing/api/orgs/${STAR_CINEPLEX_ORG_ID}/online-schedule-window`,
     { fetchFn }
   );
+}
+
+export async function fetchHoldPolicy(
+  showId: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ turnstileRequired: boolean; highDemand?: boolean; maxSeatsHeld?: number } | null> {
+  if (!isValidUuid(showId)) return null;
+  try {
+    return await fetchJson<{
+      turnstileRequired: boolean;
+      highDemand?: boolean;
+      maxSeatsHeld?: number;
+    }>(`${getApiBase()}/inventory/api/shows/${showId}/hold-policy`, {
+      timeoutMs: 6000,
+      fetchFn,
+    });
+  } catch {
+    return null;
+  }
 }
 
 export function isShowBookable(show: Showtime, now: Date = new Date()): boolean {

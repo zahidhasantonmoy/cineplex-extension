@@ -100,7 +100,7 @@ describe('selectOptimalSeats', () => {
     expect(res?.totalPaisa).toBe(90000);
   });
 
-  it('returns null when a manually requested seat is already booked', () => {
+  it('falls back to Next Side / 2nd Choice when manually requested seat is already booked', () => {
     const seats = makeHallSeats().map((s) =>
       s.seatId === 'A01' ? { ...s, status: 'Booked' } : s
     );
@@ -113,7 +113,26 @@ describe('selectOptimalSeats', () => {
       manualSeatIds: ['A01'],
     });
 
-    expect(res).toBeNull();
+    expect(res).not.toBeNull();
+    expect(res?.seatIds).toEqual(['A02']);
+  });
+
+  it('falls back from booked 1st Choice to exact 2nd Choice when available', () => {
+    const seats = makeHallSeats().map((s) =>
+      s.seatId === 'A01' || s.seatId === 'A02' ? { ...s, status: 'Booked' } : s
+    );
+    const res = selectOptimalSeats({
+      seats,
+      pricing: PRICING,
+      count: 2,
+      category: 'any',
+      zone: 'middle',
+      manualSeatIds: ['A01', 'A02'],
+      secondarySeatIds: ['B04', 'B05'],
+    });
+
+    expect(res).not.toBeNull();
+    expect(res?.seatIds).toEqual(['B04', 'B05']);
   });
 
   it('blocks non-contiguous seats by default (FR-04) and allows them only when approved', () => {

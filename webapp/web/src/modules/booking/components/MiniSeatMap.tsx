@@ -19,6 +19,8 @@ interface MiniSeatMapProps {
   seatCount?: number;
   onToggleSeat: (seatId: string) => void;
   onRefresh?: () => void;
+  autoRefresh?: boolean;
+  onToggleAutoRefresh?: (enabled: boolean) => void;
   hasBackupAccount?: boolean;
   useBackupDualFire?: boolean;
   onToggleBackupDualFire?: (checked: boolean) => void;
@@ -82,6 +84,8 @@ export function MiniSeatMap({
   seatCount = 2,
   onToggleSeat,
   onRefresh,
+  autoRefresh = false,
+  onToggleAutoRefresh,
   hasBackupAccount = false,
   useBackupDualFire = false,
   onToggleBackupDualFire,
@@ -283,17 +287,33 @@ export function MiniSeatMap({
           </span>
         </div>
 
-        {onRefresh && (
-          <button
-            type="button"
-            disabled={loading}
-            onClick={onRefresh}
-            className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-semibold text-zinc-200 transition hover:border-amber-400 hover:text-amber-300 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
-            Refresh Map
-          </button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {!isBlueprintMode && onToggleAutoRefresh && (
+            <button
+              type="button"
+              data-testid="seatmap-auto-refresh-toggle"
+              onClick={() => onToggleAutoRefresh(!autoRefresh)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 font-mono text-[10px] font-semibold transition ${
+                autoRefresh
+                  ? 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              {autoRefresh ? 'Auto 5s ON' : 'Auto 5s'}
+            </button>
+          )}
+          {onRefresh && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={onRefresh}
+              className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[10px] font-semibold text-zinc-200 transition hover:border-amber-400 hover:text-amber-300 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+              Refresh Map
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Active Selection Summary Strip */}
