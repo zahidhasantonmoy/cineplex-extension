@@ -6,6 +6,8 @@ import {
 } from '../browser/browserTransport.js';
 import { ObscuraBrowserSession, type TurnstileWaitResult } from '../browser/obscura.js';
 import type { AppDatabase } from '../db.js';
+import { getObscuraTransportMode, type ObscuraTransportMode } from '../network/api-client.js';
+import { handleChallengeLadder } from './challengeHandler.js';
 import { normalizeKcCookieValue, verifyAndExchangeSession } from './cineplexClient.js';
 
 const KC_COOKIE_NAME = '__Host-kc_session';
@@ -21,6 +23,18 @@ const ENVELOPE_COOKIE_NAMES = new Set(['cf_clearance', '__cf_bm', 'kichole_inv_a
 export interface ManagedObscuraSession {
   connect(): Promise<BrowserContext>;
   extractCookies(targetUrl: string): Promise<Array<{ name: string; value: string }>>;
+  seedCookies(
+    cookies: Array<{
+      name: string;
+      value: string;
+      url?: string;
+      domain?: string;
+      path?: string;
+      secure?: boolean;
+      httpOnly?: boolean;
+      sameSite?: 'Strict' | 'Lax' | 'None';
+    }>
+  ): Promise<number>;
   waitForTurnstileVerification(
     page: Page,
     timeoutMs?: number,
@@ -48,9 +62,11 @@ export interface ObscuraRescueResult {
 
 export interface ObscuraStatus {
   enabled: boolean;
+  transportMode: ObscuraTransportMode;
   mode: 'off' | 'external-cdp' | 'embedded';
   connected: boolean;
   hasKcCookieInContext: boolean;
+  fallbackCount: number;
   lastSyncAt?: string;
   lastWarmAt?: string;
   lastRescueAt?: string;
@@ -85,6 +101,9 @@ export class ObscuraManager {
   private transport: BrowserTransport | null = null;
   private extraCookieHeader = '';
   private contextHasKcCookie = false;
+  private fallbackCount = 0;
+  private periodicWarmTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnecting: Promise<void> | null = null;
   private lastSyncAt: string | undefined;
   private lastWarmAt: string | undefined;
   private lastRescueAt: string | undefined;
@@ -93,15 +112,116 @@ export class ObscuraManager {
 
   constructor(private readonly options: ObscuraManagerOptions) {}
 
+  getTransportMode(): ObscuraTransportMode {
+    return getObscuraTransportMode();
+  }
+
   isEnabled(): boolean {
+    const mode = this.getTransportMode();
+    if (mode === 'off') return false;
     return (
-      process.env.USE_OBSCURA_FLOW === 'true' || Boolean(process.env.OBSCURA_CDP_URL?.trim())
+      mode === 'primary' ||
+      process.env.USE_OBSCURA_FLOW === 'true' ||
+      Boolean(process.env.OBSCURA_CDP_URL?.trim())
     );
   }
 
   getMode(): ObscuraStatus['mode'] {
     if (!this.isEnabled()) return 'off';
     return process.env.OBSCURA_CDP_URL?.trim() ? 'external-cdp' : 'embedded';
+  }
+
+  recordFallback(reason?: string): void {
+    this.fallbackCount += 1;
+    if (reason) this.lastError = reason;
+  }
+
+  startPeriodicWarm(intervalMs = 20 * 60_000): void {
+    if (this.periodicWarmTimer || !this.isEnabled()) return;
+    this.periodicWarmTimer = setInterval(() => {
+      void (async () => {
+        await this.warmClearance();
+        await this.syncCookiesIntoSettings();
+      })().catch(() => null);
+    }, intervalMs);
+    this.periodicWarmTimer.unref?.();
+  }
+
+  async ensureConnected(timeoutMs = 10_000): Promise<BrowserContext> {
+    if (this.context) return this.context;
+    return await Promise.race([
+      this.getContext(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`Obscura connect timed out after ${timeoutMs}ms`)), timeoutMs)
+      ),
+    ]);
+  }
+
+  private async reconnectWithBackoff(): Promise<void> {
+    if (this.reconnecting) return this.reconnecting;
+    this.reconnecting = (async () => {
+      for (const delayMs of [300, 1000, 2500]) {
+        try {
+          await new Promise((r) => setTimeout(r, delayMs));
+          await this.getContext();
+          await this.warmClearance().catch(() => null);
+          return;
+        } catch (err) {
+          this.lastError = err instanceof Error ? err.message : String(err);
+        }
+      }
+    })().finally(() => {
+      this.reconnecting = null;
+    });
+    return this.reconnecting;
+  }
+
+  /**
+   * Primary fetch implementation used by cineplexFetchClient when OBSCURA_TRANSPORT=primary.
+   * Falls back to direct globalThis.fetch ONLY on transport/CDP errors — HTTP 4xx/5xx are returned as-is.
+   */
+  getPrimaryFetch(): typeof fetch {
+    return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      try {
+        const context = await this.ensureConnected(10_000);
+        const transport = createBrowserTransport(context);
+        const headers: Record<string, string> = {};
+        if (init?.headers) {
+          if (init.headers instanceof Headers) {
+            init.headers.forEach((v, k) => {
+              headers[k] = v;
+            });
+          } else if (Array.isArray(init.headers)) {
+            for (const [k, v] of init.headers) headers[k] = String(v);
+          } else {
+            for (const [k, v] of Object.entries(init.headers)) {
+              if (v !== undefined) headers[k] = String(v);
+            }
+          }
+        }
+        const browserRes = await transport(url, {
+          method: init?.method,
+          headers,
+          body: typeof init?.body === 'string' ? init.body : undefined,
+        });
+        // Sync any Set-Cookie updates from the browser jar in the background
+        void this.syncCookiesIntoSettings().catch(() => null);
+        return new Response(browserRes.text, {
+          status: browserRes.status,
+          statusText: browserRes.ok ? 'OK' : 'Error',
+          headers: browserRes.headers,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (this.isConnectionError(err)) {
+          this.resetConnection();
+          void this.reconnectWithBackoff();
+        }
+        this.recordFallback(`Primary transport fallback (${msg})`);
+        return globalThis.fetch(input, init);
+      }
+    };
   }
 
   getSession(): ManagedObscuraSession | null {
@@ -148,8 +268,9 @@ export class ObscuraManager {
   async seedCookiesFromSettings(): Promise<boolean> {
     const cookieVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
     if (!cookieVal) return false;
-    const context = await this.getContext();
-    await context.addCookies([
+    const session = this.session ?? (await this.getContext(), this.session);
+    if (!session) return false;
+    const landed = await session.seedCookies([
       {
         name: KC_COOKIE_NAME,
         value: cookieVal,
@@ -159,8 +280,8 @@ export class ObscuraManager {
         sameSite: 'Lax',
       },
     ]);
-    this.contextHasKcCookie = true;
-    return true;
+    this.contextHasKcCookie = landed > 0;
+    return landed > 0;
   }
 
   /**
@@ -283,23 +404,39 @@ export class ObscuraManager {
         });
         const cookieVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
         if (cookieVal) {
-          await visibleCtx.addCookies([
-            {
-              name: KC_COOKIE_NAME,
-              value: cookieVal,
-              url: `${SITE_BASE}/`,
-              secure: true,
-              httpOnly: true,
-              sameSite: 'Lax',
-            },
-          ]);
+          // __Host- prefixed cookies need URL-scoped CDP injection (no domain attribute).
+          const cdpPage = await visibleCtx.newPage();
+          const cdpClient = await visibleCtx.newCDPSession(cdpPage);
+          try {
+            await cdpClient.send('Network.setCookies', {
+              cookies: [
+                {
+                  name: KC_COOKIE_NAME,
+                  value: cookieVal,
+                  url: `${SITE_BASE}/`,
+                  secure: true,
+                  httpOnly: true,
+                  sameSite: 'Lax',
+                },
+              ],
+            });
+          } finally {
+            await cdpClient.detach().catch(() => null);
+          }
         }
         const page = await visibleCtx.newPage();
         await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => null);
         await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => null);
 
-        const verifier = new ObscuraBrowserSession();
-        const res = await verifier.waitForTurnstileVerification(page, timeoutMs, 3_000);
+        const res = await handleChallengeLadder(page, {
+          humanTimeoutMs: timeoutMs,
+          onHumanRequired: () => {
+            this.options.emit?.('turnstile_challenge_started', {
+              taskId: params.taskId,
+              showId: params.showId,
+            });
+          },
+        });
         this.lastRescueAt = new Date().toISOString();
         this.lastRescueStatus = res.status;
 
@@ -387,9 +524,11 @@ export class ObscuraManager {
   status(): ObscuraStatus {
     return {
       enabled: this.isEnabled(),
+      transportMode: this.getTransportMode(),
       mode: this.getMode(),
       connected: Boolean(this.context),
       hasKcCookieInContext: this.contextHasKcCookie,
+      fallbackCount: this.fallbackCount,
       lastSyncAt: this.lastSyncAt,
       lastWarmAt: this.lastWarmAt,
       lastRescueAt: this.lastRescueAt,
@@ -399,6 +538,10 @@ export class ObscuraManager {
   }
 
   async close(): Promise<void> {
+    if (this.periodicWarmTimer) {
+      clearInterval(this.periodicWarmTimer);
+      this.periodicWarmTimer = null;
+    }
     const session = this.session;
     this.resetConnection();
     await session?.close().catch(() => null);

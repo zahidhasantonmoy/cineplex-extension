@@ -63,6 +63,7 @@ export class TaskScheduler {
   } | null = null;
   private lastPaymentPollByTask = new Map<string, number>();
   private lastSessionKeepAliveMs = 0;
+  private bookingExecutionLock: Promise<void> = Promise.resolve();
   private sessionExpiredAlertSent = false;
 
   constructor(
@@ -618,8 +619,21 @@ export class TaskScheduler {
   private async executeBookingTask(task: BookingTask): Promise<void> {
     if (this.activeTaskIds.has(task.id)) return;
     this.activeTaskIds.add(task.id);
-    try {
+    const run = async () => {
+      if (this.obscura?.isEnabled() && this.obscura.getTransportMode() === 'primary') {
+        await this.obscura.warmClearance().catch(() => null);
+      }
       await this.executeBookingTaskInner(task);
+    };
+    try {
+      if (this.obscura?.getTransportMode() === 'primary') {
+        // Serialize primary-mode booking runs so affinity cookies in the shared browser jar do not collide
+        const next = this.bookingExecutionLock.then(run, run);
+        this.bookingExecutionLock = next.catch(() => undefined);
+        await next;
+      } else {
+        await run();
+      }
     } finally {
       this.activeTaskIds.delete(task.id);
     }

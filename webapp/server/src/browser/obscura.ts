@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type { Browser, BrowserContext, Page } from 'playwright';
 import { redactUrl } from '../network/request-interceptor.js';
 
@@ -21,6 +23,7 @@ export interface ObscuraConnectOptions {
   cdpUrl?: string;
   stealth?: boolean;
   proxyUrl?: string;
+  storageDir?: string;
   timeoutMs?: number;
   monitorNetwork?: boolean;
   onNetworkEvent?: (event: {
@@ -80,16 +83,41 @@ export class ObscuraBrowserSession {
     this.browser = await chromium.connectOverCDP(endpoint, { timeout });
     this.closed = false;
 
-    // Create an isolated context when supported, or fall back to the default CDP context
+    // Create an isolated persistent-identity context when supported, or reuse default CDP context
     const existingContexts = this.browser.contexts();
-    this.context =
-      existingContexts.length > 0
-        ? existingContexts[0]
-        : await this.browser.newContext({
-            viewport: { width: 1280, height: 800 },
-          });
+    if (existingContexts.length > 0) {
+      this.context = existingContexts[0];
+    } else {
+      const stateFile = this.getStorageStatePath();
+      this.context = await this.browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        locale: 'en-BD',
+        timezoneId: 'Asia/Dhaka',
+        ...(stateFile && existsSync(stateFile) ? { storageState: stateFile } : {}),
+      });
+    }
 
     return this.context;
+  }
+
+  private getStorageStatePath(): string | null {
+    const baseDir =
+      this.options.storageDir?.trim() ||
+      process.env.OBSCURA_STORAGE_DIR?.trim() ||
+      resolve(process.env.DATA_DIR ?? './data', 'obscura-profile');
+    try {
+      mkdirSync(baseDir, { recursive: true });
+      return join(baseDir, 'storage-state.json');
+    } catch {
+      return null;
+    }
+  }
+
+  async saveStorageState(): Promise<void> {
+    if (!this.context) return;
+    const stateFile = this.getStorageStatePath();
+    if (!stateFile) return;
+    await this.context.storageState({ path: stateFile }).catch(() => null);
   }
 
   async newPage(): Promise<Page> {
@@ -268,20 +296,142 @@ export class ObscuraBrowserSession {
 
   async extractCookies(targetUrl: string): Promise<Array<{ name: string; value: string }>> {
     if (!this.context) return [];
-    const filtered = await this.context.cookies(targetUrl).catch(() => []);
-    if (filtered.length > 0) {
-      return filtered.map((c) => ({ name: c.name, value: c.value }));
+    // 1) Playwright-level cookies — works for Playwright-launched contexts.
+    const direct = await this.context.cookies(targetUrl).catch(() => []);
+    if (direct.length > 0) {
+      return direct.map((c) => ({ name: c.name, value: c.value }));
     }
-    const all = await this.context.cookies().catch(() => []);
+
     let host = '';
     try {
-      host = new URL(targetUrl).hostname.toLowerCase();
+      host = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, '');
     } catch {
       host = '';
     }
-    return all
-      .filter((c) => !host || !c.domain || c.domain.toLowerCase().includes(host.replace(/^www\./, '')))
-      .map((c) => ({ name: c.name, value: c.value }));
+
+    // 2) CDP Network.getAllCookies — embedded Obscura over CDP can return an empty
+    //    Playwright cookie list even when the browser jar holds cookies, so query
+    //    the browser's cookie store directly.
+    try {
+      const existing = this.context.pages();
+      const page = existing[0] ?? (await this.context.newPage());
+      const client = await this.context.newCDPSession(page);
+      try {
+        const { cookies: allCookies } = await client.send('Network.getAllCookies');
+        const filtered = allCookies.filter(
+          (c) => !host || !c.domain || c.domain.toLowerCase().includes(host)
+        );
+        if (existing.length === 0) await page.close().catch(() => null);
+        return filtered.map((c) => ({ name: c.name, value: c.value }));
+      } finally {
+        await client.detach().catch(() => null);
+      }
+    } catch {
+      // CDP session unavailable (non-Chromium engine or transport quirk) — fall through.
+    }
+
+    // 3) Last resort: document.cookie from an on-origin page (non-HttpOnly names only).
+    try {
+      const existing = this.context.pages();
+      const page = existing[0] ?? (await this.context.newPage());
+      let origin = '';
+      try {
+        origin = new URL(targetUrl).origin;
+      } catch {
+        origin = '';
+      }
+      if (origin && !page.url().startsWith(origin)) {
+        await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15_000 }).catch(
+          () => null
+        );
+      }
+      const raw = await page.evaluate(() => document.cookie).catch(() => '');
+      if (existing.length === 0) await page.close().catch(() => null);
+      return raw
+        .split(';')
+        .map((pair) => pair.trim())
+        .filter(Boolean)
+        .map((pair) => {
+          const idx = pair.indexOf('=');
+          return { name: pair.slice(0, idx), value: pair.slice(idx + 1) };
+        });
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Inject cookies into the browser jar.
+   *
+   * `__Host-`/`__Secure-`-prefixed cookies are rejected by the cookie store when an
+   * explicit `domain` attribute is present (RFC 6265bis prefix rules), and in embedded
+   * CDP mode Playwright's `addCookies` does not reliably land them. Such cookies are
+   * therefore injected via the CDP `Network.setCookies` command with URL-scoping (which
+   * omits the domain attribute); all other cookies go through Playwright's `addCookies`.
+   *
+   * @returns the number of cookies that were successfully injected.
+   */
+  async seedCookies(
+    cookies: Array<{
+      name: string;
+      value: string;
+      url?: string;
+      domain?: string;
+      path?: string;
+      secure?: boolean;
+      httpOnly?: boolean;
+      sameSite?: 'Strict' | 'Lax' | 'None';
+    }>
+  ): Promise<number> {
+    if (!this.context || cookies.length === 0) return 0;
+
+    let landed = 0;
+    for (const cookie of cookies) {
+      const hostPrefixed =
+        cookie.name.startsWith('__Host-') || cookie.name.startsWith('__Secure-');
+
+      if (hostPrefixed && cookie.url) {
+        try {
+          const page = this.context.pages()[0] ?? (await this.context.newPage());
+          const client = await this.context.newCDPSession(page);
+          try {
+            await client.send('Network.setCookies', {
+              cookies: [
+                {
+                  name: cookie.name,
+                  value: cookie.value,
+                  url: cookie.url,
+                  secure: cookie.secure ?? true,
+                  httpOnly: cookie.httpOnly ?? false,
+                  ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+                },
+              ],
+            });
+            landed++;
+          } finally {
+            await client.detach().catch(() => null);
+          }
+          continue;
+        } catch {
+          // CDP session unavailable — fall through to Playwright injection below.
+        }
+      }
+
+      await this.context
+        .addCookies([
+          {
+            name: cookie.name,
+            value: cookie.value,
+            ...(cookie.url ? { url: cookie.url } : { domain: cookie.domain, path: cookie.path }),
+            ...(cookie.secure !== undefined ? { secure: cookie.secure } : {}),
+            ...(cookie.httpOnly !== undefined ? { httpOnly: cookie.httpOnly } : {}),
+            ...(cookie.sameSite ? { sameSite: cookie.sameSite } : {}),
+          } as never,
+        ])
+        .catch(() => null);
+      landed++;
+    }
+    return landed;
   }
 
   async close(): Promise<void> {
@@ -289,6 +439,7 @@ export class ObscuraBrowserSession {
     this.closed = true;
 
     try {
+      await this.saveStorageState().catch(() => null);
       await this.browser?.close().catch(() => null);
     } finally {
       this.browser = null;

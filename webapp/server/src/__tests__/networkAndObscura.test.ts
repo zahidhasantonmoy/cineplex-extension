@@ -7,9 +7,13 @@ import { ObscuraBrowserSession } from '../browser/obscura.js';
 import { AppDatabase } from '../db.js';
 import {
   ApiClient,
+  cineplexApiClient,
+  getObscuraTransportMode,
   setBrowserTransportProvider,
   setExtraCookieProvider,
+  setPrimaryFetchProvider,
 } from '../network/api-client.js';
+import { classifyChallenge, handleChallengeLadder } from '../services/challengeHandler.js';
 import { ObscuraManager, type ManagedObscuraSession } from '../services/obscuraManager.js';
 import {
   isNonIdempotentBookingOperation,
@@ -238,6 +242,10 @@ describe('Centralized Network Layer & Obscura Integration', () => {
         { name: 'cf_clearance', value: 'cf-val-123' },
         { name: 'kichole_inv_aff', value: 'node-b' },
       ],
+      seedCookies: async (cookies: Array<{ name: string; value: string }>) => {
+        addedCookies.push(...cookies.map((c) => ({ name: c.name, value: c.value })));
+        return cookies.length;
+      },
       waitForTurnstileVerification: async () => ({ status: 'verified', detected: true }),
       close: async () => undefined,
     };
@@ -318,5 +326,70 @@ describe('Centralized Network Layer & Obscura Integration', () => {
       setBrowserTransportProvider(null);
       setExtraCookieProvider(null);
     }
+  });
+
+  it('OBSCURA_TRANSPORT=primary routes cineplexApiClient via primaryFetchProvider and strips manual Cookie header', async () => {
+    const prevTransport = process.env.OBSCURA_TRANSPORT;
+    process.env.OBSCURA_TRANSPORT = 'primary';
+    assert.equal(getObscuraTransportMode(), 'primary');
+
+    let seenCookieHeader: string | undefined;
+    let calls = 0;
+    setPrimaryFetchProvider(async () => async (_input, init) => {
+      calls += 1;
+      const hdrs = (init?.headers ?? {}) as Record<string, string>;
+      seenCookieHeader = hdrs.Cookie ?? hdrs.cookie;
+      return new Response(JSON.stringify({ ok: true }), { status: 400 });
+    });
+
+    try {
+      const res = await cineplexApiClient.requestRaw('https://starcineplex.com/api/auth/me', {
+        headers: { Cookie: '__Host-kc_session=should-be-stripped' },
+      });
+      assert.equal(calls, 1);
+      // HTTP 400 is returned as-is (no fallback on HTTP errors)
+      assert.equal(res.status, 400);
+      assert.equal(seenCookieHeader, undefined);
+    } finally {
+      setPrimaryFetchProvider(null);
+      if (prevTransport === undefined) delete process.env.OBSCURA_TRANSPORT;
+      else process.env.OBSCURA_TRANSPORT = prevTransport;
+    }
+  });
+
+  it('ChallengeHandler classifies managed vs interactive challenges and invokes human fallback', async () => {
+    const managedPage = {
+      isClosed: () => false,
+      evaluate: async () => ({ kind: 'managed' as const, hasResponseToken: false, expired: false }),
+    } as unknown as Page;
+    assert.equal((await classifyChallenge(managedPage)).kind, 'managed');
+
+    let humanNotified = false;
+    let evalCount = 0;
+    const interactivePage = {
+      isClosed: () => false,
+      evaluate: async () => {
+        evalCount += 1;
+        if (evalCount === 1) {
+          return { kind: 'interactive' as const, hasResponseToken: false, expired: false };
+        }
+        return {
+          detected: true,
+          hasResponseToken: true,
+          token: 'human-solved-tok',
+          expired: false,
+        };
+      },
+    } as unknown as Page;
+
+    const result = await handleChallengeLadder(interactivePage, {
+      humanTimeoutMs: 2_000,
+      onHumanRequired: () => {
+        humanNotified = true;
+      },
+    });
+    assert.equal(humanNotified, true);
+    assert.equal(result.status, 'verified');
+    assert.equal(result.token, 'human-solved-tok');
   });
 });

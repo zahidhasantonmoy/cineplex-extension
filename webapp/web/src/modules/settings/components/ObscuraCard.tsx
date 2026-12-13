@@ -4,9 +4,11 @@ import { apiFetch } from '@/shared/api-client/client';
 
 interface ObscuraStatusResponse {
   enabled: boolean;
+  transportMode?: 'primary' | 'rescue' | 'off';
   mode: 'off' | 'external-cdp' | 'embedded';
   connected: boolean;
   hasKcCookieInContext: boolean;
+  fallbackCount?: number;
   lastSyncAt?: string;
   lastWarmAt?: string;
   lastRescueAt?: string;
@@ -94,6 +96,12 @@ export function ObscuraCard() {
       </div>
 
       <div className="space-y-1.5 text-xs text-zinc-400">
+        <div>
+          Transport:{' '}
+          <span className="text-zinc-200">
+            {status?.transportMode ?? 'rescue'} · Fallbacks: {status?.fallbackCount ?? 0}
+          </span>
+        </div>
         <div>
           Context cookie:{' '}
           <span className="text-zinc-200">

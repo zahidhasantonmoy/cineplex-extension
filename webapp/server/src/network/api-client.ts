@@ -25,8 +25,22 @@ export type ExtraCookieProvider = () => string;
  */
 export type BrowserTransportProvider = () => BrowserTransport | null;
 
+export type ObscuraTransportMode = 'primary' | 'rescue' | 'off';
+
+export function getObscuraTransportMode(): ObscuraTransportMode {
+  const raw = (process.env.OBSCURA_TRANSPORT ?? 'rescue').trim().toLowerCase();
+  if (raw === 'primary' || raw === 'off') return raw;
+  return 'rescue';
+}
+
+/**
+ * Provider hook for the primary fetch implementation (used when OBSCURA_TRANSPORT=primary).
+ */
+export type PrimaryFetchProvider = () => Promise<typeof fetch | null>;
+
 let extraCookieProvider: ExtraCookieProvider | null = null;
 let browserTransportProvider: BrowserTransportProvider | null = null;
+let primaryFetchProvider: PrimaryFetchProvider | null = null;
 
 export function setExtraCookieProvider(provider: ExtraCookieProvider | null): void {
   extraCookieProvider = provider;
@@ -34,6 +48,10 @@ export function setExtraCookieProvider(provider: ExtraCookieProvider | null): vo
 
 export function setBrowserTransportProvider(provider: BrowserTransportProvider | null): void {
   browserTransportProvider = provider;
+}
+
+export function setPrimaryFetchProvider(provider: PrimaryFetchProvider | null): void {
+  primaryFetchProvider = provider;
 }
 
 export function appendExtraCookies(cookieHeader: string): string {
@@ -81,15 +99,23 @@ export class ApiClient {
   ) {}
 
   async requestRaw(url: string, init: FetchClientRequestInit = {}): Promise<Response> {
-    const headers = {
+    const mode = getObscuraTransportMode();
+    const rawHeaders = {
       ...this.defaultHeaders,
       ...(init.headers as Record<string, string> | undefined),
     };
+    const headers =
+      mode === 'primary'
+        ? Object.fromEntries(
+            Object.entries(rawHeaders).filter(([k]) => k.toLowerCase() !== 'cookie')
+          )
+        : rawHeaders;
     const res = await this.fetchClient.request(url, { ...init, headers });
 
     // Cloudflare rescue: for allowlisted site calls blocked by a challenge, retry once
     // through the Obscura browser transport (inherits the real browser stack + cookies).
     if (
+      mode === 'rescue' &&
       !res.ok &&
       (res.status === 403 || res.status === 503) &&
       isBrowserFallbackCandidate(url, init.method)
@@ -166,6 +192,15 @@ export const cineplexFetchClient = new FetchClient({
     Accept: 'application/json',
     Origin: SITE_BASE,
     Referer: `${SITE_BASE}/`,
+  },
+  fetchImpl: async (input, init) => {
+    if (getObscuraTransportMode() === 'primary' && primaryFetchProvider) {
+      const primaryFetch = await primaryFetchProvider().catch(() => null);
+      if (primaryFetch) {
+        return primaryFetch(input, init);
+      }
+    }
+    return globalThis.fetch(input, init);
   },
 });
 

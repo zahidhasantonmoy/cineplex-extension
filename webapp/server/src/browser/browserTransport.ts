@@ -12,15 +12,26 @@ export type BrowserTransport = (
   init?: { method?: string; headers?: Record<string, string>; body?: string }
 ) => Promise<BrowserTransportResponse>;
 
-/** Headers a browser fetch() is not allowed to set — cookies ride along automatically. */
-const FORBIDDEN_IN_PAGE_HEADERS = new Set([
+/** Headers controlled by the browser/APIRequestContext jar — stripped before forwarding. */
+const BROWSER_MANAGED_HEADERS = new Set([
   'cookie',
   'host',
   'content-length',
   'connection',
+]);
+
+const FORBIDDEN_IN_PAGE_HEADERS = new Set([
+  ...BROWSER_MANAGED_HEADERS,
   'origin',
   'referer',
 ]);
+
+function stripBrowserManagedHeaders(headers?: Record<string, string>): Record<string, string> {
+  if (!headers) return {};
+  return Object.fromEntries(
+    Object.entries(headers).filter(([key]) => !BROWSER_MANAGED_HEADERS.has(key.toLowerCase()))
+  );
+}
 
 /**
  * Transport that executes HTTP requests from inside the Obscura browser context so the
@@ -35,27 +46,22 @@ export function createBrowserTransport(context: BrowserContext): BrowserTranspor
 
     // Preferred: context-level APIRequestContext — shares the cookie jar and the browser
     // process network stack, with no CORS restrictions.
-    try {
-      if (context.request) {
-        const res = await context.request.fetch(url, {
-          method,
-          headers: init.headers,
-          data: init.body,
-          timeout: 20_000,
-          failOnStatusCode: false,
-        });
-        const headers: Record<string, string> = {};
-        for (const [key, value] of Object.entries(res.headers())) {
-          headers[key] = value;
-        }
-        return { status: res.status(), ok: res.ok(), headers, text: await res.text() };
+    if (context.request) {
+      const res = await context.request.fetch(url, {
+        method,
+        headers: stripBrowserManagedHeaders(init.headers),
+        data: init.body,
+        timeout: 20_000,
+        failOnStatusCode: false,
+      });
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(res.headers())) {
+        headers[key] = value;
       }
-    } catch {
-      // fall through to the in-page fetch below
+      return { status: res.status(), ok: res.ok(), headers, text: await res.text() };
     }
 
-    // Fallback: fetch from a throwaway page. Navigate to the target origin first so
-    // same-origin calls (auth / checkout server actions) carry the full cookie jar.
+    // Fallback: in-page fetch (same-origin server actions / auth only when context.request is unavailable).
     const page = await context.newPage();
     try {
       const origin = new URL(url).origin;

@@ -183,25 +183,40 @@ export async function fetchShows(params?: { movieId?: string; venueId?: string }
   }
 }
 
+const inFlightAvailability = new Map<
+  string,
+  Promise<{ availability: AvailabilityResponse; affinityCookie?: string }>
+>();
+
 export async function fetchShowAvailability(
   showId: string
 ): Promise<{ availability: AvailabilityResponse; affinityCookie?: string }> {
   if (!isValidUuid(showId)) {
     throw new CineplexApiError('Invalid showId UUID', 400);
   }
-  try {
-    const { data, affinityCookie } = await fetchJson<AvailabilityResponse>(
-      `${API_BASE}/inventory/api/shows/${showId}/availability`
-    );
-    cachedAvailability.set(showId, { availability: data, affinityCookie, at: Date.now() });
-    return { availability: data, affinityCookie };
-  } catch (err) {
-    const cached = cachedAvailability.get(showId);
-    if (cached && Date.now() - cached.at < 2 * 60_000) {
-      return { availability: cached.availability, affinityCookie: cached.affinityCookie };
+  const existing = inFlightAvailability.get(showId);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const { data, affinityCookie } = await fetchJson<AvailabilityResponse>(
+        `${API_BASE}/inventory/api/shows/${showId}/availability`
+      );
+      cachedAvailability.set(showId, { availability: data, affinityCookie, at: Date.now() });
+      return { availability: data, affinityCookie };
+    } catch (err) {
+      const cached = cachedAvailability.get(showId);
+      if (cached && Date.now() - cached.at < 2 * 60_000) {
+        return { availability: cached.availability, affinityCookie: cached.affinityCookie };
+      }
+      throw err;
+    } finally {
+      inFlightAvailability.delete(showId);
     }
-    throw err;
-  }
+  })();
+
+  inFlightAvailability.set(showId, task);
+  return task;
 }
 
 export async function fetchSeatMap(seatMapId: string): Promise<HallSeatMap> {

@@ -41,6 +41,7 @@ import { centralizedFetch } from './network/fetch-client.js';
 import {
   setBrowserTransportProvider,
   setExtraCookieProvider,
+  setPrimaryFetchProvider,
 } from './network/api-client.js';
 import { EventsHub } from './services/eventsHub.js';
 import { ObscuraManager } from './services/obscuraManager.js';
@@ -99,6 +100,7 @@ async function main(): Promise<void> {
   });
   setExtraCookieProvider(() => obscuraManager.getExtraCookieHeader());
   setBrowserTransportProvider(() => obscuraManager.getBrowserTransport());
+  setPrimaryFetchProvider(() => Promise.resolve(obscuraManager.getPrimaryFetch()));
   const scheduler = new TaskScheduler(db, events, 5_000, APP_PUBLIC_URL, obscuraManager);
   const telegramBot = new TelegramBotController(db, events, APP_PUBLIC_URL);
 
@@ -1230,12 +1232,15 @@ async function main(): Promise<void> {
     void obscuraManager
       .getContext()
       .then(() => obscuraManager.seedCookiesFromSettings())
+      .then(() => obscuraManager.warmClearance())
+      .then(() => obscuraManager.syncCookiesIntoSettings())
       .then(() => {
+        obscuraManager.startPeriodicWarm(20 * 60_000);
         const logEntry = db.addAuditLog({
           id: randomUUID(),
           level: 'info',
           action: 'OBSCURA_WARM_STARTUP',
-          message: `Obscura persistent context ready (${obscuraManager.getMode()}).`,
+          message: `Obscura persistent context ready (${obscuraManager.getMode()}, transport=${obscuraManager.getTransportMode()}).`,
           createdAt: new Date().toISOString(),
         });
         events.broadcast('audit_log', logEntry);
