@@ -1,3 +1,4 @@
+import { ObscuraBrowserSession } from '../browser/obscura.js';
 import { SITE_BASE } from '../core/types.js';
 
 let loginInProgress = false;
@@ -17,11 +18,19 @@ export async function startInteractiveBrowserLogin(
     };
   }
 
-  if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+  const useObscuraCdp =
+    Boolean(process.env.OBSCURA_CDP_URL?.trim()) || process.env.USE_OBSCURA_AUTH === 'true';
+
+  if (
+    !useObscuraCdp &&
+    process.platform === 'linux' &&
+    !process.env.DISPLAY &&
+    !process.env.WAYLAND_DISPLAY
+  ) {
     return {
       started: false,
       error:
-        'No GUI display detected on this Linux VPS (DISPLAY is unset). Paste __Host-kc_session from your browser DevTools, or run with Xvfb/noVNC.',
+        'No GUI display detected on this Linux VPS (DISPLAY is unset). Paste __Host-kc_session from your browser DevTools, or configure OBSCURA_CDP_URL.',
     };
   }
 
@@ -29,16 +38,42 @@ export async function startInteractiveBrowserLogin(
 
   void (async () => {
     let browser: import('playwright').Browser | null = null;
+    let obscuraSession: ObscuraBrowserSession | null = null;
     try {
-      const { chromium } = await import('playwright');
-      browser = await chromium.launch({
-        headless: false,
-      });
-      const context = await browser.newContext({
-        viewport: { width: 1100, height: 800 },
-      });
-      const page = await context.newPage();
+      let context: import('playwright').BrowserContext;
+      let page: import('playwright').Page;
+
+      if (useObscuraCdp) {
+        obscuraSession = new ObscuraBrowserSession({
+          cdpUrl: process.env.OBSCURA_CDP_URL,
+          monitorNetwork: true,
+        });
+        context = await obscuraSession.connect();
+        page = await obscuraSession.newPage();
+      } else {
+        const { chromium } = await import('playwright');
+        browser = await chromium.launch({
+          headless: false,
+        });
+        context = await browser.newContext({
+          viewport: { width: 1100, height: 800 },
+        });
+        page = await context.newPage();
+      }
+
       await page.goto(`${SITE_BASE}/login`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+      // Wait for any Turnstile challenge if present before polling for session cookie
+      const verifier = obscuraSession ?? new ObscuraBrowserSession();
+      const turnstileState = await verifier.waitForTurnstileVerification(page, 120_000);
+      if (
+        turnstileState.detected &&
+        turnstileState.status !== 'verified' &&
+        turnstileState.status !== 'not_present'
+      ) {
+        onError(turnstileState.error ?? `Turnstile verification ${turnstileState.status}.`);
+        return;
+      }
 
       const deadline = Date.now() + 3 * 60_000; // 3 minutes for user to sign in
       let capturedCookie = '';
@@ -66,6 +101,7 @@ export async function startInteractiveBrowserLogin(
       onError(err instanceof Error ? err.message : 'Failed to launch browser sign-in window.');
     } finally {
       loginInProgress = false;
+      await obscuraSession?.close().catch(() => null);
       await browser?.close().catch(() => null);
     }
   })();

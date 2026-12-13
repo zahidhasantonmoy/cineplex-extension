@@ -37,6 +37,7 @@ import {
   switchBanglaQrToCard,
   verifyAndExchangeSession,
 } from './services/cineplexClient.js';
+import { centralizedFetch } from './network/fetch-client.js';
 import { EventsHub } from './services/eventsHub.js';
 import { TaskScheduler } from './services/scheduler.js';
 import { sendTelegramMessage, sendTelegramQrPhoto } from './services/telegram.js';
@@ -322,9 +323,11 @@ async function main(): Promise<void> {
     const samples: number[] = [];
     for (let i = 0; i < 3; i++) {
       const t0 = Date.now();
-      await fetch('https://api.kichole.com/catalog/api/venues', {
+      await centralizedFetch('https://api.kichole.com/catalog/api/venues', {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        retries: 1,
+        timeoutMs: 8_000,
       }).catch(() => null);
       samples.push(Math.max(1, Date.now() - t0));
     }

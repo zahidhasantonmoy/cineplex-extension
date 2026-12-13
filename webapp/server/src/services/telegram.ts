@@ -1,3 +1,4 @@
+import { centralizedFetch } from '../network/fetch-client.js';
 import QRCode from 'qrcode';
 
 export interface TelegramSendResult {
@@ -59,7 +60,7 @@ export async function sendTelegramMessage(
   }
 
   try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken.trim()}/sendMessage`, {
+    const res = await centralizedFetch(`https://api.telegram.org/bot${botToken.trim()}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -106,7 +107,7 @@ export async function sendTelegramQrPhoto(
       form.append('reply_markup', JSON.stringify(markup));
     }
 
-    const res = await fetch(`https://api.telegram.org/bot${botToken.trim()}/sendPhoto`, {
+    const res = await centralizedFetch(`https://api.telegram.org/bot${botToken.trim()}/sendPhoto`, {
       method: 'POST',
       body: form,
     });
