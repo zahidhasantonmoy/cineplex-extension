@@ -1,18 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { API_BASE, SITE_BASE, STAR_CINEPLEX_ORG_ID, } from '../core/types.js';
 import { isValidUuid } from '../core/validators.js';
+import { appendExtraCookies, cineplexApiClient } from '../network/api-client.js';
+import { NetworkApiError } from '../network/error-handler.js';
+import { centralizedFetch } from '../network/fetch-client.js';
+import { getKiCholeClock, getServerNowMs } from '../network/response-interceptor.js';
+export { getKiCholeClock, getServerNowMs };
 const FALLBACK_PAYMENT_ACTION_HASH = '40b4ce00c5abe1cc8267719b6037dc504023f51e88';
-let serverClockOffsetMs = 0;
-export function getServerNowMs() {
-    return Date.now() + serverClockOffsetMs;
-}
-export class CineplexApiError extends Error {
-    status;
-    code;
+export class CineplexApiError extends NetworkApiError {
     constructor(message, status, code) {
-        super(message);
-        this.status = status;
-        this.code = code;
+        super(message, status, code);
         this.name = 'CineplexApiError';
     }
 }
@@ -53,104 +50,17 @@ function unwrapArray(data) {
     }
     return [];
 }
-function extractSetCookie(res, name) {
-    const anyHeaders = res.headers;
-    const cookies = anyHeaders.getSetCookie ? anyHeaders.getSetCookie() : [];
-    for (const c of cookies) {
-        const m = new RegExp(`${name}=([^;]+)`, 'i').exec(c);
-        if (m)
-            return `${name}=${m[1]}`;
-    }
-    const single = res.headers.get('set-cookie');
-    if (single) {
-        const m = new RegExp(`${name}=([^;]+)`, 'i').exec(single);
-        if (m)
-            return `${name}=${m[1]}`;
-    }
-    return undefined;
-}
-let kiCholeOffsetMs = 0;
-let kiCholeClockSynced = false;
-export function getKiCholeClock() {
-    const now = Date.now();
-    return {
-        serverNowMs: now,
-        kiCholeNowMs: now + kiCholeOffsetMs,
-        offsetMs: kiCholeOffsetMs,
-        synced: kiCholeClockSynced,
-    };
-}
 async function fetchJson(url, init) {
-    const method = (init?.method ?? 'GET').toUpperCase();
-    const maxAttempts = init?.retries ?? (method === 'GET' ? 3 : 1);
-    const timeoutMs = init?.timeoutMs ?? 12_000;
-    let lastErr;
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-            const reqStart = Date.now();
-            const res = await fetch(url, {
-                ...init,
-                headers: {
-                    Accept: 'application/json',
-                    Origin: SITE_BASE,
-                    Referer: `${SITE_BASE}/`,
-                    ...(init?.headers ?? {}),
-                },
-                signal: controller.signal,
-            });
-            const reqEnd = Date.now();
-            const dateHdr = res.headers.get('date');
-            if (dateHdr) {
-                const srvMs = Date.parse(dateHdr);
-                if (!Number.isNaN(srvMs)) {
-                    const offset = Math.round(srvMs - (reqStart + reqEnd) / 2);
-                    serverClockOffsetMs = offset;
-                    kiCholeOffsetMs = offset;
-                    kiCholeClockSynced = true;
-                }
-            }
-            const affinityCookie = extractSetCookie(res, 'kichole_inv_aff');
-            if (!res.ok) {
-                const text = await res.text().catch(() => '');
-                let errCode;
-                try {
-                    const parsed = JSON.parse(text);
-                    if (typeof parsed?.code === 'string')
-                        errCode = parsed.code;
-                }
-                catch {
-                    // ignore non-JSON error body
-                }
-                const apiErr = new CineplexApiError(`API ${res.status} (${new URL(url).pathname}): ${text.slice(0, 160)}`, res.status, errCode);
-                const retryable = res.status === 429 || res.status >= 500;
-                if (retryable && attempt < maxAttempts) {
-                    lastErr = apiErr;
-                    await new Promise((r) => setTimeout(r, 300 * attempt + Math.floor(Math.random() * 200)));
-                    continue;
-                }
-                throw apiErr;
-            }
-            const data = (await res.json());
-            return { data, affinityCookie };
-        }
-        catch (err) {
-            lastErr = err;
-            if (err instanceof CineplexApiError && err.status < 500 && err.status !== 429) {
-                throw err;
-            }
-            if (attempt < maxAttempts) {
-                await new Promise((r) => setTimeout(r, 300 * attempt + Math.floor(Math.random() * 200)));
-                continue;
-            }
-            throw err;
-        }
-        finally {
-            clearTimeout(timer);
-        }
+    try {
+        const res = await cineplexApiClient.requestJson(url, init);
+        return { data: res.data, affinityCookie: res.affinityCookie };
     }
-    throw lastErr ?? new Error(`Failed to fetch ${url}`);
+    catch (err) {
+        if (err instanceof NetworkApiError && !(err instanceof CineplexApiError)) {
+            throw new CineplexApiError(err.message, err.status, err.code);
+        }
+        throw err;
+    }
 }
 // Resilient in-memory cache for static catalog & transient upstream 5xx blips
 let cachedVenues = null;
@@ -278,43 +188,47 @@ export async function fetchSeatMap(seatMapId) {
         orientation: data.orientation,
     };
 }
+/** Probe whether a show enforces a Turnstile check at lock time (same endpoint the extension uses). */
+export async function fetchShowHoldPolicy(showId) {
+    if (!isValidUuid(showId)) {
+        throw new CineplexApiError('Invalid showId UUID', 400);
+    }
+    const { data } = await fetchJson(`${API_BASE}/inventory/api/shows/${showId}/hold-policy`);
+    return data;
+}
 export async function verifyAndExchangeSession(params) {
     const nowIso = new Date().toISOString();
     const cookieVal = normalizeKcCookieValue(params.kcSessionCookie ?? '');
     if (cookieVal) {
-        const cookieHeader = `__Host-kc_session=${cookieVal}; kc_hint=1`;
-        const fetchToken = () => fetch(`${SITE_BASE}/api/auth/token`, {
+        const cookieHeader = appendExtraCookies(`__Host-kc_session=${cookieVal}; kc_hint=1`);
+        const fetchToken = () => cineplexApiClient.requestRaw(`${SITE_BASE}/api/auth/token`, {
             method: 'GET',
             headers: {
-                Accept: 'application/json',
                 Cookie: cookieHeader,
-                Origin: SITE_BASE,
-                Referer: `${SITE_BASE}/`,
             },
         });
         try {
             const [tokenInit, meRes] = await Promise.all([
                 fetchToken(),
-                fetch(`${SITE_BASE}/api/auth/me`, {
+                cineplexApiClient
+                    .requestRaw(`${SITE_BASE}/api/auth/me`, {
                     method: 'GET',
                     headers: {
-                        Accept: 'application/json',
                         Cookie: cookieHeader,
-                        Origin: SITE_BASE,
-                        Referer: `${SITE_BASE}/`,
                     },
-                }).catch(() => null),
+                })
+                    .catch(() => null),
             ]);
             let tokenRes = tokenInit;
             if (tokenRes.status === 401) {
-                const refreshRes = await fetch(`${SITE_BASE}/api/auth/refresh`, {
+                const refreshRes = await cineplexApiClient
+                    .requestRaw(`${SITE_BASE}/api/auth/refresh`, {
                     method: 'POST',
                     headers: {
                         Cookie: cookieHeader,
-                        Origin: SITE_BASE,
-                        Referer: `${SITE_BASE}/`,
                     },
-                }).catch(() => null);
+                })
+                    .catch(() => null);
                 if (refreshRes?.ok) {
                     tokenRes = await fetchToken();
                 }
@@ -439,17 +353,16 @@ export async function extendLock(params) {
     };
 }
 export async function cancelPaymentIntent(params) {
-    await fetch(`${API_BASE}/ticketing/api/payments/${encodeURIComponent(params.txnId)}/cancel?lockTicketId=${encodeURIComponent(params.ticketId)}&keepHold=false`, {
+    await cineplexApiClient
+        .requestRaw(`${API_BASE}/ticketing/api/payments/${encodeURIComponent(params.txnId)}/cancel?lockTicketId=${encodeURIComponent(params.ticketId)}&keepHold=false`, {
         method: 'POST',
         headers: {
-            Accept: 'application/json',
             'Content-Type': 'application/json',
             Authorization: `Bearer ${params.accessToken}`,
-            Origin: SITE_BASE,
-            Referer: `${SITE_BASE}/`,
         },
         body: '{}',
-    }).catch(() => null);
+    })
+        .catch(() => null);
 }
 export async function releaseSeats(params) {
     const { data } = await fetchJson(`${API_BASE}/inventory/api/shows/${params.showId}/release-seats`, {
@@ -472,14 +385,14 @@ async function discoverCheckoutActionHash(cookieHeader) {
         return cachedCheckoutActionHash.hash;
     }
     try {
-        const htmlRes = await fetch(`${SITE_BASE}/checkout?lang=en`, {
+        const htmlRes = await centralizedFetch(`${SITE_BASE}/checkout?lang=en`, {
             headers: { Cookie: cookieHeader, Accept: 'text/html' },
         });
         if (!htmlRes.ok)
             return FALLBACK_PAYMENT_ACTION_HASH;
         const html = await htmlRes.text();
         const scriptUrls = Array.from(new Set(Array.from(html.matchAll(/(\/_next\/static\/chunks\/[^"\\]+\.js)/g)).map((m) => `${SITE_BASE}${m[1]}`)));
-        const chunks = await Promise.all(scriptUrls.slice(0, 35).map((url) => fetch(url)
+        const chunks = await Promise.all(scriptUrls.slice(0, 35).map((url) => centralizedFetch(url, { retries: 1 })
             .then((r) => (r.ok ? r.text() : ''))
             .catch(() => '')));
         for (const jsText of chunks) {
@@ -520,7 +433,7 @@ export async function initiateCheckoutPayment(params) {
             error: 'Checkout Server Action requires __Host-kc_session cookie. Seats are locked; paste cookie to auto-checkout.',
         };
     }
-    const cookieHeader = `__Host-kc_session=${cookieVal}; kc_hint=1`;
+    const cookieHeader = appendExtraCookies(`__Host-kc_session=${cookieVal}; kc_hint=1`);
     let termsVersion = 2;
     try {
         const termsRes = await fetchJson(`${API_BASE}/cms/api/checkout-terms/${STAR_CINEPLEX_ORG_ID}`);
@@ -532,7 +445,7 @@ export async function initiateCheckoutPayment(params) {
         // default version 2
     }
     const actionHash = await discoverCheckoutActionHash(cookieHeader);
-    const res = await fetch(`${SITE_BASE}/checkout?lang=en`, {
+    const res = await cineplexApiClient.requestRaw(`${SITE_BASE}/checkout?lang=en`, {
         method: 'POST',
         headers: {
             'Content-Type': 'text/plain;charset=UTF-8',
@@ -623,13 +536,10 @@ export async function fetchPaymentStatus(params) {
 }
 export async function switchBanglaQrToCard(params) {
     const qs = new URLSearchParams({ keepHold: 'true', lockTicketId: params.lockTicketId });
-    const switchRes = await fetch(`${API_BASE}/ticketing/api/payments/banglaqr/${encodeURIComponent(params.txnId)}/switch?${qs.toString()}`, {
+    const switchRes = await cineplexApiClient.requestRaw(`${API_BASE}/ticketing/api/payments/banglaqr/${encodeURIComponent(params.txnId)}/switch?${qs.toString()}`, {
         method: 'POST',
         headers: {
             Authorization: `Bearer ${params.accessToken}`,
-            Accept: 'application/json',
-            Origin: SITE_BASE,
-            Referer: `${SITE_BASE}/`,
         },
     });
     if (!switchRes.ok) {

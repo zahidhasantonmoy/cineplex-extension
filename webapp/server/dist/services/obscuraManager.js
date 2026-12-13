@@ -1,0 +1,275 @@
+import { SITE_BASE } from '../core/types.js';
+import { createBrowserTransport, } from '../browser/browserTransport.js';
+import { ObscuraBrowserSession } from '../browser/obscura.js';
+import { normalizeKcCookieValue, verifyAndExchangeSession } from './cineplexClient.js';
+const KC_COOKIE_NAME = '__Host-kc_session';
+/**
+ * Non-session cookies harvested from the browser jar and appended to direct-HTTP
+ * Cookie headers so Cloudflare clearance / inventory affinity ride along.
+ * The kc session itself is never duplicated here — it is passed explicitly by callers.
+ */
+const ENVELOPE_COOKIE_NAMES = new Set(['cf_clearance', '__cf_bm', 'kichole_inv_aff']);
+/**
+ * Owns the persistent Obscura browser context used as the session/challenge guardian
+ * around the fast direct-HTTP booking path: cookie sync in/out of the browser jar,
+ * Cloudflare clearance warming, legitimate (human-verified) Turnstile rescue, and a
+ * browser-stack transport for Cloudflare-blocked auth/checkout calls.
+ *
+ * Guardrails: never fabricates or replays Turnstile tokens; booking hot path stays on
+ * direct HTTP; every failure degrades gracefully to the pre-Obscura behavior.
+ */
+export class ObscuraManager {
+    options;
+    session = null;
+    context = null;
+    connecting = null;
+    transport = null;
+    extraCookieHeader = '';
+    contextHasKcCookie = false;
+    lastSyncAt;
+    lastWarmAt;
+    lastRescueAt;
+    lastRescueStatus;
+    lastError;
+    constructor(options) {
+        this.options = options;
+    }
+    isEnabled() {
+        return (process.env.USE_OBSCURA_FLOW === 'true' || Boolean(process.env.OBSCURA_CDP_URL?.trim()));
+    }
+    getMode() {
+        if (!this.isEnabled())
+            return 'off';
+        return process.env.OBSCURA_CDP_URL?.trim() ? 'external-cdp' : 'embedded';
+    }
+    getSession() {
+        return this.session;
+    }
+    /** Lazily connect (and re-seed the stored login), reusing one context for the app lifetime. */
+    async getContext() {
+        if (!this.isEnabled()) {
+            throw new Error('Obscura flow is disabled (set USE_OBSCURA_FLOW=true or OBSCURA_CDP_URL to enable).');
+        }
+        if (this.context)
+            return this.context;
+        if (!this.connecting) {
+            const attempt = (async () => {
+                const session = this.options.sessionFactory?.() ??
+                    new ObscuraBrowserSession({
+                        cdpUrl: process.env.OBSCURA_CDP_URL,
+                        monitorNetwork: true,
+                    });
+                const context = await session.connect();
+                this.session = session;
+                this.context = context;
+                this.lastError = undefined;
+                // Re-seed the stored login into the fresh context so it starts signed-in.
+                await this.seedCookiesFromSettings().catch((err) => {
+                    this.lastError = err instanceof Error ? err.message : String(err);
+                });
+                return context;
+            })();
+            this.connecting = attempt;
+            void attempt
+                .finally(() => {
+                if (this.connecting === attempt)
+                    this.connecting = null;
+            })
+                .catch(() => null);
+        }
+        return this.connecting;
+    }
+    /** Inject the stored __Host-kc_session into the browser context so it starts logged-in. */
+    async seedCookiesFromSettings() {
+        const cookieVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
+        if (!cookieVal)
+            return false;
+        const context = await this.getContext();
+        await context.addCookies([
+            {
+                name: KC_COOKIE_NAME,
+                value: cookieVal,
+                url: `${SITE_BASE}/`,
+                secure: true,
+                httpOnly: true,
+                sameSite: 'Lax',
+            },
+        ]);
+        this.contextHasKcCookie = true;
+        return true;
+    }
+    /**
+     * Open starcineplex.com in the Obscura context so Cloudflare clearance cookies are
+     * fresh. Managed challenges that auto-clear in the stealth context are awaited
+     * briefly; interactive challenges are never bypassed.
+     */
+    async warmClearance() {
+        try {
+            const context = await this.getContext();
+            const page = await context.newPage();
+            const t0 = Date.now();
+            try {
+                await page.goto(`${SITE_BASE}/?lang=en`, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 25_000,
+                });
+                await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => null);
+                // If a managed challenge appeared, give the stealth context a short window to
+                // clear it legitimately. Interactive challenges time out here and surface later
+                // via rescueTurnstile with a longer window.
+                await this.session
+                    ?.waitForTurnstileVerification(page, 15_000)
+                    .catch(() => null);
+                this.lastWarmAt = new Date().toISOString();
+                return { ok: !page.isClosed(), loadMs: Date.now() - t0 };
+            }
+            finally {
+                await page.close().catch(() => null);
+            }
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (this.isConnectionError(err))
+                this.resetConnection();
+            this.lastError = message;
+            return { ok: false, loadMs: 0, error: message };
+        }
+    }
+    /**
+     * Pull cookies from the browser jar: cf_clearance/__cf_bm/kichole_inv_aff become the
+     * direct-HTTP envelope, and a fresher __Host-kc_session replaces the stored one — but
+     * only after it verifies successfully, so a dead browser cookie never clobbers a
+     * working pasted one.
+     */
+    async syncCookiesIntoSettings() {
+        try {
+            const session = this.session ?? (await this.getContext(), this.session);
+            if (!session)
+                return { updatedKc: false, cookieCount: 0 };
+            const cookies = await session.extractCookies(SITE_BASE);
+            this.extraCookieHeader = cookies
+                .filter((c) => ENVELOPE_COOKIE_NAMES.has(c.name))
+                .map((c) => `${c.name}=${c.value}`)
+                .join('; ');
+            let updatedKc = false;
+            const kc = cookies.find((c) => c.name === KC_COOKIE_NAME);
+            if (kc?.value && kc.value.trim().length > 10) {
+                this.contextHasKcCookie = true;
+                const storedVal = normalizeKcCookieValue(this.options.db.getSettings().kcSessionCookie);
+                if (kc.value !== storedVal) {
+                    const verify = this.options.verifySession ?? verifyAndExchangeSession;
+                    const { authState } = await verify({ kcSessionCookie: kc.value });
+                    if (authState.authenticated) {
+                        this.options.db.updateSettings({ kcSessionCookie: kc.value, authState });
+                        updatedKc = true;
+                        this.options.emit?.('auth_updated', authState);
+                    }
+                }
+            }
+            this.lastSyncAt = new Date().toISOString();
+            return { updatedKc, cookieCount: cookies.length };
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (this.isConnectionError(err))
+                this.resetConnection();
+            this.lastError = message;
+            return { updatedKc: false, cookieCount: 0 };
+        }
+    }
+    getExtraCookieHeader() {
+        return this.extraCookieHeader;
+    }
+    /**
+     * Rescue path for HOLD_TURNSTILE_REQUIRED: open the show seats / checkout page in the
+     * Obscura window, wait for legitimate (human or auto-cleared) Turnstile verification,
+     * then sync the refreshed cookies. Never fabricates, replays, or bypasses tokens.
+     */
+    async rescueTurnstile(params) {
+        const timeoutMs = params.timeoutMs ?? Number(process.env.OBSCURA_CHALLENGE_TIMEOUT_MS ?? '120000');
+        try {
+            const context = await this.getContext();
+            const page = await context.newPage();
+            try {
+                const target = params.showId
+                    ? `${SITE_BASE}/shows/${params.showId}/seats?lang=en`
+                    : `${SITE_BASE}/checkout?lang=en`;
+                await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => null);
+                await page.waitForLoadState('networkidle', { timeout: 8_000 }).catch(() => null);
+                const res = await this.session.waitForTurnstileVerification(page, timeoutMs);
+                this.lastRescueAt = new Date().toISOString();
+                this.lastRescueStatus = res.status;
+                const ok = res.status === 'verified';
+                if (ok) {
+                    const sync = await this.syncCookiesIntoSettings().catch(() => null);
+                    return { ok: true, status: res.status, cookiesSynced: Boolean(sync?.cookieCount) };
+                }
+                const errMsg = res.error ??
+                    (res.status === 'not_present'
+                        ? 'Turnstile widget did not render in headless Obscura context; complete verification in a headed browser (OBSCURA_CDP_URL) or directly on starcineplex.com.'
+                        : `Turnstile rescue ${res.status}`);
+                this.lastError = errMsg;
+                return { ok: false, status: res.status, error: errMsg };
+            }
+            finally {
+                await page.close().catch(() => null);
+            }
+        }
+        catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            if (this.isConnectionError(err))
+                this.resetConnection();
+            this.lastError = message;
+            this.lastRescueAt = new Date().toISOString();
+            this.lastRescueStatus = 'failed';
+            return { ok: false, status: 'failed', error: message };
+        }
+    }
+    /**
+     * Transport through the browser network stack, used only by the api-client fallback
+     * for Cloudflare-blocked auth/checkout calls. Returns null when the flow is disabled
+     * or no context is connected — never spawns a browser mid-request.
+     */
+    getBrowserTransport() {
+        if (!this.isEnabled() || !this.context)
+            return null;
+        if (!this.transport)
+            this.transport = createBrowserTransport(this.context);
+        return this.transport;
+    }
+    status() {
+        return {
+            enabled: this.isEnabled(),
+            mode: this.getMode(),
+            connected: Boolean(this.context),
+            hasKcCookieInContext: this.contextHasKcCookie,
+            lastSyncAt: this.lastSyncAt,
+            lastWarmAt: this.lastWarmAt,
+            lastRescueAt: this.lastRescueAt,
+            lastRescueStatus: this.lastRescueStatus,
+            lastError: this.lastError,
+        };
+    }
+    async close() {
+        const session = this.session;
+        this.resetConnection();
+        await session?.close().catch(() => null);
+    }
+    resetConnection() {
+        this.session = null;
+        this.context = null;
+        this.connecting = null;
+        this.transport = null;
+        this.contextHasKcCookie = false;
+        this.extraCookieHeader = '';
+    }
+    isConnectionError(err) {
+        const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+        return (msg.includes('target closed') ||
+            msg.includes('browser has been closed') ||
+            msg.includes('context or browser has been closed') ||
+            msg.includes('cdp session closed') ||
+            msg.includes('connection closed') ||
+            msg.includes('websocket'));
+    }
+}

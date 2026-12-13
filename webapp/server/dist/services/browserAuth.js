@@ -1,34 +1,70 @@
+import { ObscuraBrowserSession } from '../browser/obscura.js';
 import { SITE_BASE } from '../core/types.js';
 let loginInProgress = false;
 export function isBrowserLoginInProgress() {
     return loginInProgress;
 }
-export async function startInteractiveBrowserLogin(onCaptured, onError) {
+export async function startInteractiveBrowserLogin(onCaptured, onError, options) {
     if (loginInProgress) {
         return {
             started: false,
             error: 'A browser sign-in window is already open. Complete sign-in in that window.',
         };
     }
-    if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    const managerEnabled = Boolean(options?.obscuraManager?.isEnabled());
+    const useObscuraCdp = managerEnabled ||
+        Boolean(process.env.OBSCURA_CDP_URL?.trim()) ||
+        process.env.USE_OBSCURA_AUTH === 'true';
+    if (!useObscuraCdp &&
+        process.platform === 'linux' &&
+        !process.env.DISPLAY &&
+        !process.env.WAYLAND_DISPLAY) {
         return {
             started: false,
-            error: 'No GUI display detected on this Linux VPS (DISPLAY is unset). Paste __Host-kc_session from your browser DevTools, or run with Xvfb/noVNC.',
+            error: 'No GUI display detected on this Linux VPS (DISPLAY is unset). Paste __Host-kc_session from your browser DevTools, or configure OBSCURA_CDP_URL.',
         };
     }
     loginInProgress = true;
     void (async () => {
         let browser = null;
+        let oneShotObscura = null;
+        let sharedContextPage = false;
+        let page = null;
         try {
-            const { chromium } = await import('playwright');
-            browser = await chromium.launch({
-                headless: false,
-            });
-            const context = await browser.newContext({
-                viewport: { width: 1100, height: 800 },
-            });
-            const page = await context.newPage();
+            let context;
+            if (managerEnabled && options?.obscuraManager) {
+                context = await options.obscuraManager.getContext();
+                page = await context.newPage();
+                sharedContextPage = true;
+            }
+            else if (useObscuraCdp) {
+                oneShotObscura = new ObscuraBrowserSession({
+                    cdpUrl: process.env.OBSCURA_CDP_URL,
+                    monitorNetwork: true,
+                });
+                context = await oneShotObscura.connect();
+                page = await oneShotObscura.newPage();
+            }
+            else {
+                const { chromium } = await import('playwright');
+                browser = await chromium.launch({
+                    headless: false,
+                });
+                context = await browser.newContext({
+                    viewport: { width: 1100, height: 800 },
+                });
+                page = await context.newPage();
+            }
             await page.goto(`${SITE_BASE}/login`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+            // Wait for any Turnstile challenge if present before polling for session cookie
+            const verifier = oneShotObscura ?? new ObscuraBrowserSession();
+            const turnstileState = await verifier.waitForTurnstileVerification(page, 120_000);
+            if (turnstileState.detected &&
+                turnstileState.status !== 'verified' &&
+                turnstileState.status !== 'not_present') {
+                onError(turnstileState.error ?? `Turnstile verification ${turnstileState.status}.`);
+                return;
+            }
             const deadline = Date.now() + 3 * 60_000; // 3 minutes for user to sign in
             let capturedCookie = '';
             while (Date.now() < deadline && !page.isClosed()) {
@@ -54,6 +90,10 @@ export async function startInteractiveBrowserLogin(onCaptured, onError) {
         }
         finally {
             loginInProgress = false;
+            if (sharedContextPage && page) {
+                await page.close().catch(() => null);
+            }
+            await oneShotObscura?.close().catch(() => null);
             await browser?.close().catch(() => null);
         }
     })();

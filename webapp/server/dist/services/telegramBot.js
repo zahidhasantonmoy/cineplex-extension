@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { cancelPaymentIntent, fetchShows, getKiCholeClock, releaseSeats, verifyAndExchangeSession, } from './cineplexClient.js';
+import { centralizedFetch } from '../network/fetch-client.js';
 import { sendTelegramMessage } from './telegram.js';
 /**
  * Lightweight two-way Telegram bot controller using getUpdates long-polling.
@@ -58,7 +59,7 @@ export class TelegramBotController {
             });
             if (this.offset > 0)
                 qs.set('offset', String(this.offset));
-            const res = await fetch(`https://api.telegram.org/bot${token}/getUpdates?${qs.toString()}`);
+            const res = await centralizedFetch(`https://api.telegram.org/bot${token}/getUpdates?${qs.toString()}`, { timeoutMs: 15_000, retries: 1 });
             if (!res.ok) {
                 this.scheduleNext(10_000);
                 return;
