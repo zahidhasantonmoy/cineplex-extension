@@ -2826,7 +2826,43 @@ export function App() {
 
           {paymentHandoff ? (
             <PaymentHandoffCard
-              handoff={paymentHandoff}
+              handoff={(() => {
+                const holdShowId = activeHold?.showId;
+                const matchedShow =
+                  (holdShowId ? shows.find((s) => s.id === holdShowId) : null) ?? selectedShow;
+                const matchedMovie = matchedShow
+                  ? movies.find((m) => m.id === matchedShow.movieId)
+                  : selectedMovie;
+                const matchedVenue = matchedShow
+                  ? venues.find((v) => v.id === matchedShow.venueId)
+                  : venues.find((v) => v.id === prefs.venueId);
+                const matchedHall = matchedShow
+                  ? halls.find((h) => h.id === matchedShow.hallId)
+                  : null;
+                return {
+                  ...paymentHandoff,
+                  seatIds: paymentHandoff.seatIds?.length
+                    ? paymentHandoff.seatIds
+                    : activeHold?.seatIds,
+                  amountPaisa: paymentHandoff.amountPaisa || activeHold?.totalPaisa || undefined,
+                  seatCategory:
+                    paymentHandoff.seatCategory ??
+                    (prefs.category && prefs.category !== 'any' ? prefs.category : undefined),
+                  movieTitle:
+                    paymentHandoff.movieTitle ??
+                    matchedMovie?.title?.en ??
+                    matchedMovie?.title?.bn,
+                  venueName:
+                    matchedVenue?.name?.en ??
+                    matchedVenue?.shortCode ??
+                    paymentHandoff.venueName,
+                  hallName:
+                    matchedHall?.name?.en ?? matchedHall?.name?.bn ?? paymentHandoff.hallName,
+                  format: paymentHandoff.format ?? matchedShow?.format,
+                  showDate: paymentHandoff.showDate ?? matchedShow?.date ?? prefs.date,
+                  showTime: paymentHandoff.showTime ?? matchedShow?.time,
+                };
+              })()}
               nowMs={nowMs}
               switchingToCard={switchingToCard}
               relocking={relockingNext}

@@ -7,11 +7,15 @@ import {
   Copy,
   CreditCard,
   ExternalLink,
+  Film,
   Loader2,
+  MapPin,
   QrCode,
   RefreshCw,
+  Ticket,
   X,
 } from 'lucide-react';
+import { formatShowTime12h } from '../../lib/api';
 import type { PaymentHandoffState } from '../../lib/types';
 import { formatBdt } from '../../lib/validators';
 
@@ -132,6 +136,74 @@ export function PaymentHandoffCard({
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {/* Booking & Seat Summary */}
+      {(handoff.movieTitle ||
+        handoff.venueName ||
+        handoff.hallName ||
+        handoff.showDate ||
+        handoff.showTime ||
+        (handoff.seatIds && handoff.seatIds.length > 0)) && (
+        <div
+          data-testid="payment-booking-summary"
+          className="space-y-2 rounded-xl border border-amber-400/30 bg-zinc-950/90 p-2.5"
+        >
+          {handoff.movieTitle && (
+            <div className="flex items-start gap-1.5">
+              <Film className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <div className="min-w-0">
+                <p className="truncate text-xs font-bold text-white">{handoff.movieTitle}</p>
+                {(handoff.showDate || handoff.showTime) && (
+                  <p className="font-mono text-[10px] text-zinc-400">
+                    {handoff.showDate ?? ''}
+                    {handoff.showDate && handoff.showTime ? ' · ' : ''}
+                    {handoff.showTime ? formatShowTime12h(handoff.showTime) : ''}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {(handoff.venueName || handoff.hallName || handoff.format) && (
+            <div className="flex items-center gap-1.5 text-[10px] text-zinc-300">
+              <MapPin className="h-3 w-3 shrink-0 text-zinc-400" />
+              <span className="truncate">
+                {[handoff.venueName, handoff.hallName, handoff.format].filter(Boolean).join(' · ')}
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
+            <div className="space-y-1">
+              <p className="flex items-center gap-1 font-mono text-[10px] font-semibold uppercase text-amber-300">
+                <Ticket className="h-3 w-3" />
+                Paying For {handoff.seatIds?.length ? `${handoff.seatIds.length} Seat(s)` : 'Locked Seats'}
+                {handoff.seatCategory ? ` · ${handoff.seatCategory}` : ''}
+              </p>
+              {handoff.seatIds && handoff.seatIds.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {handoff.seatIds.map((seat) => (
+                    <span
+                      key={seat}
+                      className="rounded-md border border-amber-400/40 bg-amber-400/15 px-1.5 py-0.5 font-mono text-[11px] font-bold text-amber-100"
+                    >
+                      {seat}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+            {handoff.amountPaisa !== undefined && handoff.amountPaisa > 0 && (
+              <div className="text-right">
+                <p className="font-mono text-[9px] uppercase text-zinc-400">Total Payable</p>
+                <p className="font-mono text-sm font-extrabold text-amber-300">
+                  {formatBdt(handoff.amountPaisa)}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Scannable Bangla QR Image */}
       {handoff.channel === 'banglaqr' && qrDataUrl && !isSettled && (

@@ -1241,6 +1241,35 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+async function enrichPaymentHandoff(base: PaymentHandoffState): Promise<PaymentHandoffState> {
+  try {
+    const { orders, activeHold } = await loadOrdersState();
+    const matchedOrder =
+      orders.find(
+        (o) =>
+          (base.lockTicketId && o.hold?.ticketId === base.lockTicketId) ||
+          (activeHold && o.hold?.ticketId === activeHold.ticketId) ||
+          o.status === 'held'
+      ) ?? null;
+    const hold = matchedOrder?.hold ?? activeHold;
+
+    return {
+      ...base,
+      seatIds: base.seatIds?.length ? base.seatIds : hold?.seatIds,
+      amountPaisa: base.amountPaisa || hold?.totalPaisa || undefined,
+      seatCategory:
+        base.seatCategory ?? (matchedOrder?.category && matchedOrder.category !== 'any' ? matchedOrder.category : undefined),
+      movieTitle: base.movieTitle ?? matchedOrder?.label,
+      venueName: base.venueName ?? matchedOrder?.venueId,
+      hallName: base.hallName ?? matchedOrder?.hallFilter,
+      format: base.format ?? (matchedOrder?.preferredFormat && matchedOrder.preferredFormat !== 'any' ? matchedOrder.preferredFormat : undefined),
+      showDate: base.showDate ?? matchedOrder?.date,
+    };
+  } catch {
+    return base;
+  }
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const url = changeInfo.url ?? tab.url ?? '';
 
@@ -1256,7 +1285,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 
   if (url.startsWith('https://pay.sslcommerz.com/')) {
-    const handoff: PaymentHandoffState = {
+    const baseHandoff: PaymentHandoffState = {
       channel: 'sslcommerz',
       url,
       tabId,
@@ -1264,8 +1293,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       status: 'Pending',
       updatedAt: Date.now(),
     };
-    void chrome.storage.session.set({ [PAYMENT_HANDOFF_KEY]: handoff });
-    void chrome.runtime.sendMessage({ type: 'PAYMENT_HANDOFF_READY', payload: handoff }).catch(() => {});
+    void enrichPaymentHandoff(baseHandoff).then((handoff) => {
+      void chrome.storage.session.set({ [PAYMENT_HANDOFF_KEY]: handoff });
+      void chrome.runtime.sendMessage({ type: 'PAYMENT_HANDOFF_READY', payload: handoff }).catch(() => {});
+    });
     notifyUser('SSLCommerz Payment Ready!', 'Link captured in Side Panel — complete within 3 minutes.');
   }
 });
@@ -1657,17 +1688,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message?.type === 'PAYMENT_HANDOFF_READY') {
-    const handoff: PaymentHandoffState = {
+    const baseHandoff: PaymentHandoffState = {
       ...(message.payload as PaymentHandoffState),
       tabId: sender.tab?.id ?? (message.payload as PaymentHandoffState).tabId,
     };
-    void chrome.storage.session.set({ [PAYMENT_HANDOFF_KEY]: handoff });
-    if (handoff.channel === 'banglaqr') {
-      notifyUser(
-        `Bangla QR Ready (${handoff.amountPaisa ? formatBdt(handoff.amountPaisa) : ''})`,
-        'Scan QR in Side Panel to complete payment.'
-      );
-    }
+    void enrichPaymentHandoff(baseHandoff).then((handoff) => {
+      void chrome.storage.session.set({ [PAYMENT_HANDOFF_KEY]: handoff });
+      if (handoff.channel === 'banglaqr') {
+        const seatSummary = handoff.seatIds?.length ? ` · Seats: ${handoff.seatIds.join(', ')}` : '';
+        notifyUser(
+          `Bangla QR Ready (${handoff.amountPaisa ? formatBdt(handoff.amountPaisa) : ''})`,
+          `Scan QR in Side Panel to complete payment${seatSummary}.`
+        );
+      }
+    });
     return false;
   }
 

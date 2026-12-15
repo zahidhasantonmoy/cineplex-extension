@@ -238,6 +238,15 @@ export interface PaymentHandoffState {
   status?: string; // Pending, Settled, Failed, Expired
   tabId?: number;
   updatedAt: number;
+  // Booking summary context shown alongside QR / payment link
+  seatIds?: string[];
+  seatCategory?: string;
+  movieTitle?: string;
+  venueName?: string;
+  hallName?: string;
+  format?: string;
+  showDate?: string;
+  showTime?: string;
 }
 
 export interface SniperTelemetry {
