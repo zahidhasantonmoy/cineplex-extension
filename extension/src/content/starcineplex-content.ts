@@ -1346,13 +1346,29 @@ async function resumeDomBookingIfPending(): Promise<void> {
     await new Promise((r) => setTimeout(r, 40));
   }
 
-  // Human-in-the-loop Turnstile wait: if Cloudflare Turnstile is on /seats and unverified,
-  // alert the user clearly and wait passively for them to tick "Verify you are human" (never bypass!).
-  const turnstileNode = document.querySelector<HTMLElement>(
-    'iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"], input[id^="cf-chl-widget-"][id$="_response"]'
-  );
-  if (turnstileNode && !hasTurnstileToken()) {
-    turnstileNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const isSeatsReadyToContinue = (): boolean => {
+    const btn = document.querySelector<HTMLButtonElement>('button[aria-label^="Proceed to checkout"]');
+    if (!btn || btn.disabled) return false;
+    const label = btn.getAttribute('aria-label') ?? '';
+    return !/with\s+0\s+seat/i.test(label);
+  };
+
+  const hasVisibleTurnstileWidget = (): boolean => {
+    const container = document.querySelector<HTMLElement>(
+      '[data-testid="tenant-seats-turnstile"], [role="group"][aria-label="Security check"]'
+    );
+    if (!container) return false;
+    const rect = container.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  };
+
+  // Human-in-the-loop Turnstile wait: ONLY pause if the Turnstile widget is actually visible,
+  // unverified, AND Continue is not already enabled (e.g. token already consumed to hold seats).
+  if (hasVisibleTurnstileWidget() && !hasTurnstileToken() && !isSeatsReadyToContinue()) {
+    const turnstileNode = document.querySelector<HTMLElement>(
+      '[data-testid="tenant-seats-turnstile"], [role="group"][aria-label="Security check"]'
+    );
+    turnstileNode?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     void chrome.runtime.sendMessage({ type: 'FOCUS_SENDER_TAB' }).catch(() => {});
     void chrome.runtime
       .sendMessage({
@@ -1379,8 +1395,10 @@ async function resumeDomBookingIfPending(): Promise<void> {
       .catch(() => {});
 
     const deadline = Date.now() + 90_000;
+    let passed = false;
     while (Date.now() < deadline) {
-      if (hasTurnstileToken()) {
+      if (hasTurnstileToken() || !hasVisibleTurnstileWidget() || isSeatsReadyToContinue()) {
+        passed = true;
         showHud('dom', 'Security Check Verified!', 'Waiting for page sync & proceeding to Checkout...', 'success');
         // Allow React's Turnstile onSuccess callback to commit token state before clicking Continue
         await new Promise((r) => setTimeout(r, 350));
@@ -1388,7 +1406,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
       }
       await new Promise((r) => setTimeout(r, 40));
     }
-    if (!hasTurnstileToken()) {
+    if (!passed) {
       reportContentError(
         'Turnstile Timeout',
         'Security check was not completed within 90s. Tick Verify you are human and click Continue.',
