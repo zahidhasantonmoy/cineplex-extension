@@ -1335,16 +1335,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
     return;
   }
 
-  const clickedIds: string[] = [];
-  for (const btn of toClick) {
-    const seatId = btn.getAttribute('data-seat-id') ?? '';
-    clickedIds.push(seatId);
-    btn.scrollIntoView({ block: 'nearest' });
-    btn.style.outline = '2px solid #fbbf24';
-    showHud('dom', `Clicking Seat ${seatId}`, `Selecting ${clickedIds.join(', ')} in DOM...`, 'info');
-    btn.click();
-    await new Promise((r) => setTimeout(r, 40));
-  }
+  const plannedIds = toClick.map((b) => b.getAttribute('data-seat-id') ?? '').filter(Boolean);
 
   const isSeatsReadyToContinue = (): boolean => {
     const btn = document.querySelector<HTMLButtonElement>('button[aria-label^="Proceed to checkout"]');
@@ -1362,59 +1353,82 @@ async function resumeDomBookingIfPending(): Promise<void> {
     return rect.width > 0 && rect.height > 0;
   };
 
-  // Human-in-the-loop Turnstile wait: ONLY pause if the Turnstile widget is actually visible,
-  // unverified, AND Continue is not already enabled (e.g. token already consumed to hold seats).
+  // Star Cineplex requires Turnstile BEFORE tapping seats ("This show needs a quick security check before seats are held").
+  // Wait briefly for passive Turnstile to auto-complete first, then alert the user if manual tick is needed.
   if (hasVisibleTurnstileWidget() && !hasTurnstileToken() && !isSeatsReadyToContinue()) {
-    const turnstileNode = document.querySelector<HTMLElement>(
-      '[data-testid="tenant-seats-turnstile"], [role="group"][aria-label="Security check"]'
-    );
-    turnstileNode?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    void chrome.runtime.sendMessage({ type: 'FOCUS_SENDER_TAB' }).catch(() => {});
-    void chrome.runtime
-      .sendMessage({
-        type: 'TURNSTILE_ATTENTION_REQUIRED',
-        payload: { seatIds: clickedIds, showId: job.showId },
-      })
-      .catch(() => {});
-    showHud(
-      'dom',
-      'Security Check Required',
-      `Seats ${clickedIds.join(', ')} selected! Tick "Verify you are human" — Extension will auto-click Continue & Checkout immediately.`,
-      'warn'
-    );
-    void chrome.runtime
-      .sendMessage({
-        type: 'RUNTIME_ERROR',
-        payload: {
-          title: 'Tick "Verify you are human" on /seats',
-          message: `Seats ${clickedIds.join(', ')} are selected in DOM. Complete the Turnstile checkbox on the page — auto-checkout will continue immediately.`,
-          source: 'content',
-          notify: true,
-        },
-      })
-      .catch(() => {});
+    showHud('dom', 'Waiting for Security Check', `Verifying Turnstile before locking ${plannedIds.join(', ')}...`, 'info');
+    const passiveDeadline = Date.now() + 2_500;
+    while (Date.now() < passiveDeadline) {
+      if (hasTurnstileToken() || !hasVisibleTurnstileWidget() || isSeatsReadyToContinue()) break;
+      await new Promise((r) => setTimeout(r, 60));
+    }
 
-    const deadline = Date.now() + 90_000;
-    let passed = false;
-    while (Date.now() < deadline) {
-      if (hasTurnstileToken() || !hasVisibleTurnstileWidget() || isSeatsReadyToContinue()) {
-        passed = true;
-        showHud('dom', 'Security Check Verified!', 'Waiting for page sync & proceeding to Checkout...', 'success');
-        // Allow React's Turnstile onSuccess callback to commit token state before clicking Continue
-        await new Promise((r) => setTimeout(r, 350));
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 40));
-    }
-    if (!passed) {
-      reportContentError(
-        'Turnstile Timeout',
-        'Security check was not completed within 90s. Tick Verify you are human and click Continue.',
-        'content',
-        true
+    if (hasVisibleTurnstileWidget() && !hasTurnstileToken() && !isSeatsReadyToContinue()) {
+      const turnstileNode = document.querySelector<HTMLElement>(
+        '[data-testid="tenant-seats-turnstile"], [role="group"][aria-label="Security check"]'
       );
-      return;
+      turnstileNode?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      void chrome.runtime.sendMessage({ type: 'FOCUS_SENDER_TAB' }).catch(() => {});
+      void chrome.runtime
+        .sendMessage({
+          type: 'TURNSTILE_ATTENTION_REQUIRED',
+          payload: { seatIds: plannedIds, showId: job.showId },
+        })
+        .catch(() => {});
+      showHud(
+        'dom',
+        'Security Check Required',
+        `Tick "Verify you are human" — Extension will immediately select ${plannedIds.join(', ')} & Checkout.`,
+        'warn'
+      );
+      void chrome.runtime
+        .sendMessage({
+          type: 'RUNTIME_ERROR',
+          payload: {
+            title: 'Tick "Verify you are human" on /seats',
+            message: `Complete the Turnstile checkbox on the page — seats ${plannedIds.join(', ')} will be selected & checked out immediately.`,
+            source: 'content',
+            notify: true,
+          },
+        })
+        .catch(() => {});
+
+      const deadline = Date.now() + 90_000;
+      let passed = false;
+      while (Date.now() < deadline) {
+        if (hasTurnstileToken() || !hasVisibleTurnstileWidget() || isSeatsReadyToContinue()) {
+          passed = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (!passed) {
+        reportContentError(
+          'Turnstile Timeout',
+          'Security check was not completed within 90s. Tick Verify you are human and click Continue.',
+          'content',
+          true
+        );
+        return;
+      }
     }
+
+    showHud('dom', 'Security Check Verified!', `Selecting seats ${plannedIds.join(', ')}...`, 'success');
+    // Allow React's Turnstile onSuccess callback to commit token state before tapping seats
+    await new Promise((r) => setTimeout(r, 350));
+  }
+
+  // Click target seats AFTER Turnstile is verified so Star Cineplex holds them cleanly
+  const clickedIds: string[] = [];
+  for (const btn of toClick) {
+    if (!btn.isConnected || btn.disabled || btn.getAttribute('data-seat-state') === 'sold') continue;
+    const seatId = btn.getAttribute('data-seat-id') ?? '';
+    clickedIds.push(seatId);
+    btn.scrollIntoView({ block: 'nearest' });
+    btn.style.outline = '2px solid #fbbf24';
+    showHud('dom', `Selecting Seat ${seatId}`, `Locking ${clickedIds.join(', ')} in DOM...`, 'info');
+    btn.click();
+    await new Promise((r) => setTimeout(r, 120));
   }
 
   const findContinueBtn = () => {
