@@ -19,7 +19,7 @@ import {
 
 const AUTO_CHECKOUT_KEY = 'sc_autobooker_checkout';
 const DOM_BOOKING_JOB_KEY = 'sc_dom_booking_job';
-const CHECKOUT_HANDOFF_TTL_MS = 120_000;
+const CHECKOUT_HANDOFF_TTL_MS = 300_000;
 const TURNSTILE_ALERT_DELAY_MS = 8_000;
 const MAX_LOCK_ATTEMPTS = 5;
 
@@ -208,7 +208,12 @@ function waitForElement<T extends Element>(
         resolve(found);
       }
     });
-    observer.observe(document.documentElement, { childList: true, subtree: true });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'aria-checked', 'aria-pressed', 'data-seat-state', 'class'],
+    });
     setTimeout(() => {
       observer.disconnect();
       resolve(null);
@@ -345,6 +350,26 @@ async function runAutoCheckoutHydration(config: PendingCheckoutConfig): Promise<
   if (payButton && !payButton.disabled) {
     showHud('dom', 'Submitting Checkout', 'Clicking Pay button now...', 'success');
     payButton.click();
+
+    const payDeadline = Date.now() + 8_000;
+    while (Date.now() < payDeadline) {
+      if (!window.location.pathname.startsWith('/checkout')) {
+        return;
+      }
+      const alertNode = document.querySelector<HTMLElement>('[role="alert"], .text-destructive');
+      const alertText = alertNode?.textContent?.trim();
+      if (alertText && alertText.length > 5 && /error|fail|expired|invalid|could not|required/i.test(alertText)) {
+        reportContentError('Checkout Error', alertText.slice(0, 180), 'checkout', true);
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    reportContentError(
+      'Checkout Submit Stalled',
+      'Clicked Pay on /checkout, but payment page did not load within 8s. Check the browser tab.',
+      'checkout',
+      true
+    );
   } else {
     reportContentError(
       'Pay Button Disabled',
@@ -558,7 +583,12 @@ async function monitorBanglaQrOnReturnPage(): Promise<void> {
     }
   }
 
-  if (initial?.qrPayload) {
+  const emitBanglaQrHandoff = (qrData: {
+    qrPayload: string;
+    amountPaisa?: number;
+    payByUtc?: string;
+    status?: string;
+  }) => {
     void chrome.runtime
       .sendMessage({
         type: 'PAYMENT_HANDOFF_READY',
@@ -576,14 +606,25 @@ async function monitorBanglaQrOnReturnPage(): Promise<void> {
           format,
           showDate,
           showTime,
-          qrPayload: initial.qrPayload,
-          amountPaisa: initial.amountPaisa,
-          expiresAt: initial.payByUtc,
-          status: initial.status ?? 'Pending',
+          qrPayload: qrData.qrPayload,
+          amountPaisa: qrData.amountPaisa,
+          expiresAt: qrData.payByUtc,
+          status: qrData.status ?? 'Pending',
           updatedAt: Date.now(),
         },
       })
       .catch(() => {});
+  };
+
+  let handoffSent = false;
+  if (initial?.qrPayload) {
+    handoffSent = true;
+    emitBanglaQrHandoff({
+      qrPayload: initial.qrPayload,
+      amountPaisa: initial.amountPaisa,
+      payByUtc: initial.payByUtc,
+      status: initial.status,
+    });
   }
 
   let lastStatus = initial?.status ?? 'Pending';
@@ -597,6 +638,18 @@ async function monitorBanglaQrOnReturnPage(): Promise<void> {
     void fetchQrStatus()
       .then((data) => {
         if (!data) return;
+        if (!handoffSent && data.qrPayload) {
+          handoffSent = true;
+          if (!lockTicketId) lockTicketId = data.lockTicketId ?? data.bookingId;
+          if (!showId) showId = data.showId;
+          if (seatIds.length === 0) seatIds = extractSeatList(data.seatIds ?? data.seats);
+          emitBanglaQrHandoff({
+            qrPayload: data.qrPayload,
+            amountPaisa: data.amountPaisa,
+            payByUtc: data.payByUtc,
+            status: data.status,
+          });
+        }
         const nextStatus = data.status ?? lastStatus;
         if (nextStatus !== lastStatus) {
           lastStatus = nextStatus;
@@ -1273,9 +1326,27 @@ async function resumeDomBookingIfPending(): Promise<void> {
     return m ? m[0].trim() : null;
   };
 
+  // Dismiss PWA install banner ("Add Star Cineplex to your home screen") if it overlaps bottom controls
+  const dismissPwaInstallBanner = () => {
+    const candidates = Array.from(document.querySelectorAll<HTMLElement>('div, section, aside'));
+    const banner = candidates.find((el) =>
+      /add star cineplex to your home screen/i.test(el.textContent ?? '')
+    );
+    if (!banner) return;
+    const closeBtn = Array.from(banner.querySelectorAll<HTMLButtonElement>('button')).find(
+      (b) =>
+        /close|dismiss/i.test(b.getAttribute('aria-label') ?? '') ||
+        b.textContent?.trim() === '' ||
+        b.textContent?.trim() === '×'
+    );
+    closeBtn?.click();
+  };
+  dismissPwaInstallBanner();
+
   // Up to 2 attempts: if Star Cineplex rejects the first Continue right after Turnstile
-  // ("We could not hold ... Please tap the seat again, then Continue"), re-tap seats & Continue once.
+  // ("We could not hold ... Please tap the seat again, then Continue"), re-tap seats (or next open seats) & Continue once.
   for (let attempt = 1; attempt <= 2; attempt++) {
+    dismissPwaInstallBanner();
     const continueBtn = await waitForElement<HTMLButtonElement>(findContinueBtn, 8_000);
     if (!continueBtn) {
       reportContentError(
@@ -1303,12 +1374,14 @@ async function resumeDomBookingIfPending(): Promise<void> {
     }
 
     if (holdError && attempt === 1 && hasTurnstileToken()) {
-      showHud('dom', 'Re-tapping Seats', `${holdError} — re-selecting ${clickedIds.join(', ')}...`, 'warn');
+      showHud('dom', 'Re-tapping Seats', `${holdError} — re-selecting seats...`, 'warn');
+      let selectedCount = 0;
+      const nextClicked: string[] = [];
       for (const id of clickedIds) {
         const btn = document.querySelector<HTMLButtonElement>(
           `[role="grid"] button[role="gridcell"][data-seat-id="${id}"]`
         );
-        if (btn && !btn.disabled) {
+        if (btn && !btn.disabled && btn.getAttribute('data-seat-state') !== 'sold') {
           const isSelected =
             btn.getAttribute('aria-pressed') === 'true' ||
             btn.getAttribute('data-seat-state') === 'selected';
@@ -1316,7 +1389,39 @@ async function resumeDomBookingIfPending(): Promise<void> {
             btn.click();
             await new Promise((r) => setTimeout(r, 80));
           }
+          selectedCount += 1;
+          nextClicked.push(id);
         }
+      }
+      // If any original seat was sold while completing Turnstile, pick next available seats in DOM
+      if (selectedCount < job.count) {
+        const freshOpen = Array.from(
+          document.querySelectorAll<HTMLButtonElement>('[role="grid"] button[role="gridcell"][data-seat-id]')
+        ).filter(
+          (b) =>
+            b.getAttribute('data-seat-state') === 'available' &&
+            !b.disabled &&
+            !nextClicked.includes(b.getAttribute('data-seat-id') ?? '')
+        );
+        const preferred = freshOpen.filter(
+          (b) =>
+            job.category === 'any' ||
+            (b.getAttribute('data-category') ?? '').toLowerCase() === job.category.toLowerCase()
+        );
+        const pool = preferred.length >= job.count - selectedCount
+          ? preferred
+          : job.fallbackToAnyCategory
+            ? freshOpen
+            : preferred;
+        for (const fallbackBtn of pool.slice(0, job.count - selectedCount)) {
+          fallbackBtn.click();
+          const fid = fallbackBtn.getAttribute('data-seat-id') ?? '';
+          if (fid) nextClicked.push(fid);
+          await new Promise((r) => setTimeout(r, 80));
+        }
+      }
+      if (nextClicked.length > 0) {
+        clickedIds.splice(0, clickedIds.length, ...nextClicked);
       }
       await new Promise((r) => setTimeout(r, 250));
       continue;

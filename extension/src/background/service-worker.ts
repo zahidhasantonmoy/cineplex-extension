@@ -1313,7 +1313,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: Boolean(auth.authenticated),
         detail: auth.authenticated ? 'Session valid' : 'Not logged in — Sign In first',
       });
-      const tabs = await chrome.tabs.query({ url: `${SITE_BASE}/*` });
+      const tabs = await chrome.tabs.query({
+        url: [`${SITE_BASE}/*`, 'https://www.starcineplex.com/*'],
+      });
       items.push({
         id: 'tab',
         label: 'starcineplex.com tab',
@@ -1321,17 +1323,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         detail: tabs.length > 0 ? 'Tab open' : 'No tab open — one will be opened on launch',
       });
       let scAlive = false;
+      let autoInjected = false;
       if (tabs[0]?.id !== undefined) {
         scAlive = await chrome.tabs
           .sendMessage(tabs[0].id, { type: 'CHECK_AUTH' })
           .then(() => true)
           .catch(() => false);
+        if (!scAlive) {
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: tabs[0].id },
+              files: ['content.js'],
+            });
+            await new Promise((r) => setTimeout(r, 180));
+            scAlive = await chrome.tabs
+              .sendMessage(tabs[0].id, { type: 'CHECK_AUTH' })
+              .then(() => true)
+              .catch(() => false);
+            autoInjected = scAlive;
+          } catch {
+            scAlive = false;
+          }
+        }
       }
       items.push({
         id: 'content',
         label: 'Content script',
         ok: scAlive,
-        detail: scAlive ? 'Responding' : 'Not responding — refresh the site tab (auto-injected on launch)',
+        detail: scAlive
+          ? autoInjected
+            ? 'Ready (auto-injected into open tab)'
+            : 'Responding'
+          : 'Not responding — refresh the site tab',
       });
       sendResponse({ ok: true, report: { ok: items.every((i) => i.ok), items } });
     })().catch((err) =>
@@ -1755,7 +1778,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         ok: Boolean(auth.authenticated),
         detail: auth.authenticated ? 'Session valid' : 'Not logged in — Sign In first',
       });
-      const tabs = await chrome.tabs.query({ url: `${SITE_BASE}/*` });
+      const tabs = await chrome.tabs.query({
+        url: [`${SITE_BASE}/*`, 'https://www.starcineplex.com/*'],
+      });
       items.push({
         id: 'tab',
         label: 'starcineplex.com tab',
@@ -1763,17 +1788,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         detail: tabs.length > 0 ? 'Tab open' : 'No tab open — one will be opened on launch',
       });
       let scAlive = false;
+      let autoInjected = false;
       if (tabs[0]?.id !== undefined) {
         scAlive = await chrome.tabs
           .sendMessage(tabs[0].id, { type: 'CHECK_AUTH' })
           .then(() => true)
           .catch(() => false);
+        if (!scAlive) {
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: tabs[0].id },
+              files: ['content.js'],
+            });
+            await new Promise((r) => setTimeout(r, 180));
+            scAlive = await chrome.tabs
+              .sendMessage(tabs[0].id, { type: 'CHECK_AUTH' })
+              .then(() => true)
+              .catch(() => false);
+            autoInjected = scAlive;
+          } catch {
+            scAlive = false;
+          }
+        }
       }
       items.push({
         id: 'content',
         label: 'Content script',
         ok: scAlive,
-        detail: scAlive ? 'Responding' : 'Not responding — refresh the site tab (auto-injected on launch)',
+        detail: scAlive
+          ? autoInjected
+            ? 'Ready (auto-injected into open tab)'
+            : 'Responding'
+          : 'Not responding — refresh the site tab',
       });
       sendResponse({ ok: true, report: { ok: items.every((i) => i.ok), items } });
     })().catch((err) =>
