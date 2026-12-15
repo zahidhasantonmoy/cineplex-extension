@@ -756,8 +756,7 @@ export class TaskScheduler {
         return;
       }
       matchedShowId = match.show.id;
-
-      matchedShowId = match.show.id;
+      this.updateTask(task, { lastMatchedShowId: match.show.id });
       this.log(
         'info',
         'TASK_TRIGGERED',

@@ -46,11 +46,19 @@ export async function startInteractiveBrowserLogin(
     let oneShotObscura: ObscuraBrowserSession | null = null;
     let sharedContextPage = false;
     let page: import('playwright').Page | null = null;
+    /**
+     * Embedded CDP contexts (obscura-node) return an empty list from Playwright's
+     * context.cookies() even when the jar holds cookies, so capture goes through the
+     * session's CDP-backed extractCookies when one owns the context.
+     */
+    let extractor: { extractCookies(url: string): Promise<Array<{ name: string; value: string }>> } | null =
+      null;
     try {
       let context: import('playwright').BrowserContext;
 
       if (managerEnabled && options?.obscuraManager) {
         context = await options.obscuraManager.getContext();
+        extractor = options.obscuraManager.getSession();
         page = await context.newPage();
         sharedContextPage = true;
       } else if (useObscuraCdp) {
@@ -58,6 +66,7 @@ export async function startInteractiveBrowserLogin(
           cdpUrl: process.env.OBSCURA_CDP_URL,
           monitorNetwork: true,
         });
+        extractor = oneShotObscura;
         context = await oneShotObscura.connect();
         page = await oneShotObscura.newPage();
       } else {
@@ -89,7 +98,9 @@ export async function startInteractiveBrowserLogin(
       let capturedCookie = '';
 
       while (Date.now() < deadline && !page.isClosed()) {
-        const cookies = await context.cookies(SITE_BASE);
+        const cookies = extractor
+          ? await extractor.extractCookies(SITE_BASE).catch(() => [])
+          : await context.cookies(SITE_BASE).catch(() => []);
         const kc = cookies.find((c) => c.name === '__Host-kc_session' && c.value.trim().length > 10);
         if (kc) {
           capturedCookie = kc.value.trim();

@@ -207,6 +207,8 @@ export interface BookingTask {
   handoff?: PaymentHandoff;
   backupHandoff?: PaymentHandoff;
   backupStatusReason?: string;
+  /** Last show id matched during execution — lets manual rescue target the correct seat page. */
+  lastMatchedShowId?: string;
   createdAt: string;
   updatedAt: string;
 }

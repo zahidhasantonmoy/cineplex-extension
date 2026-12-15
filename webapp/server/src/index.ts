@@ -1148,7 +1148,7 @@ async function main(): Promise<void> {
     return { status: obscuraManager.status(), sync };
   });
 
-  app.post<{ Params: { taskId: string } }>(
+  app.post<{ Params: { taskId: string }; Body: { showId?: string } }>(
     '/api/obscura/rescue/:taskId',
     async (req, reply) => {
       const task = db.getTask(req.params.taskId);
@@ -1160,7 +1160,14 @@ async function main(): Promise<void> {
         });
       }
 
-      const showId = task.handoff?.showId;
+      let body: { showId?: string } = {};
+      try {
+        body = ((await req.body) ?? {}) as { showId?: string };
+      } catch {
+        body = {};
+      }
+      const showId =
+        body.showId?.trim() || task.handoff?.showId || task.lastMatchedShowId || undefined;
 
       events.broadcast('turnstile_challenge_started', {
         taskId: task.id,
@@ -1201,6 +1208,36 @@ async function main(): Promise<void> {
       return { ok: true, rescue, task: triggered ?? resumed };
     }
   );
+
+  // Accept human-captured CF/affinity cookies (e.g. a cf_clearance copied from the
+  // DevTools of a browser that completed the check) and feed them into the direct-HTTP
+  // envelope. No token fabrication — only carries cookies a human already obtained.
+  app.post<{
+    Body: { cookies?: Array<{ name: string; value: string }> };
+  }>('/api/obscura/envelope', async (req, reply) => {
+    let body: { cookies?: Array<{ name: string; value: string }> } = {};
+    try {
+      body = ((await req.body) ?? {}) as {
+        cookies?: Array<{ name: string; value: string }>;
+      };
+    } catch {
+      body = {};
+    }
+    const cookies = Array.isArray(body.cookies)
+      ? body.cookies.filter(
+          (c) => c && typeof c.name === 'string' && typeof c.value === 'string'
+        )
+      : [];
+    const accepted = await obscuraManager.injectEnvelopeCookies(cookies);
+    if (accepted === 0) {
+      return reply.code(400).send({
+        ok: false,
+        error:
+          'No accepted cookies. Supported names: cf_clearance, __cf_bm, kichole_inv_aff.',
+      });
+    }
+    return { ok: true, accepted, status: obscuraManager.status() };
+  });
 
   const webDistDir = resolve(__dirname, '../../web/dist');
   if (existsSync(join(webDistDir, 'index.html'))) {

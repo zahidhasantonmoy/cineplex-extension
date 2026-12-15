@@ -372,6 +372,45 @@ export class ObscuraManager {
   }
 
   /**
+   * Feed human-captured cookies (e.g. a cf_clearance copied from the DevTools of a
+   * browser that legitimately completed the check) directly into the direct-HTTP
+   * envelope. Same filter as applyCookiesList; merges into the existing header
+   * instead of clobbering unrelated names. Also best-effort seeds the live browser
+   * jar so later browser-transport calls carry them. Never fabricates or replays
+   * Turnstile tokens — only carries cookies a human already obtained.
+   * Returns the count of accepted cookie names.
+   */
+  async injectEnvelopeCookies(cookies: Array<{ name: string; value: string }>): Promise<number> {
+    const accepted = cookies.filter(
+      (c) => ENVELOPE_COOKIE_NAMES.has(c.name) && Boolean(c.value?.trim())
+    );
+    if (accepted.length === 0) return 0;
+
+    const merged = new Map<string, string>();
+    for (const pair of this.extraCookieHeader.split('; ')) {
+      const eq = pair.indexOf('=');
+      if (eq > 0) merged.set(pair.slice(0, eq), pair.slice(eq + 1));
+    }
+    for (const c of accepted) merged.set(c.name, c.value.trim());
+    this.extraCookieHeader = [...merged.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    this.lastSyncAt = new Date().toISOString();
+
+    if (this.context) {
+      await this.context
+        .addCookies(
+          accepted.map((c) => ({
+            name: c.name,
+            value: c.value.trim(),
+            url: `${SITE_BASE}/`,
+            secure: true,
+          }))
+        )
+        .catch(() => null);
+    }
+    return accepted.length;
+  }
+
+  /**
    * Rescue path for HOLD_TURNSTILE_REQUIRED: open the show seats / checkout page in the
    * Obscura window, wait for legitimate (human or auto-cleared) Turnstile verification,
    * then sync the refreshed cookies. Never fabricates, replays, or bypasses tokens.
