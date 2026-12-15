@@ -1226,6 +1226,85 @@ async function resumeDomBookingIfPending(): Promise<void> {
     if (id) availMap.set(id, b);
   }
 
+  const pickBestDomButtons = (
+    pool: HTMLButtonElement[],
+    needed: number,
+    category: string,
+    zone: SeatZone,
+    fallbackAny: boolean
+  ): HTMLButtonElement[] => {
+    const catPool = pool.filter(
+      (b) => category === 'any' || (b.getAttribute('data-category') ?? '').toLowerCase() === category.toLowerCase()
+    );
+    const activePool = catPool.length >= needed ? catPool : fallbackAny ? pool : catPool;
+    if (activePool.length === 0) return [];
+
+    // Group by row prefix (e.g., E10 -> row "E", col 10)
+    const rowsMap = new Map<string, Array<{ btn: HTMLButtonElement; col: number }>>();
+    const rowOrder: string[] = [];
+    for (const btn of activePool) {
+      const id = (btn.getAttribute('data-seat-id') ?? '').toUpperCase();
+      const m = /^([A-Z]+)(\d+)$/.exec(id);
+      const row = m ? m[1] : 'Z';
+      const col = m ? Number.parseInt(m[2], 10) : 0;
+      if (!rowsMap.has(row)) {
+        rowsMap.set(row, []);
+        rowOrder.push(row);
+      }
+      rowsMap.get(row)!.push({ btn, col });
+    }
+
+    const totalRows = Math.max(1, rowOrder.length);
+    const rowScore = (idx: number) => {
+      if (totalRows <= 1) return 0;
+      const norm = idx / (totalRows - 1);
+      if (zone === 'front') return norm;
+      if (zone === 'back') return 1 - norm;
+      return Math.abs(norm - 0.62); // middle / any -> sweet spot ~62% back
+    };
+
+    const rankedRows = rowOrder
+      .map((row, idx) => ({ row, score: rowScore(idx), items: rowsMap.get(row)!.sort((a, b) => a.col - b.col) }))
+      .sort((a, b) => a.score - b.score);
+
+    // Try contiguous run closest to row center first
+    for (const r of rankedRows) {
+      if (r.items.length < needed) continue;
+      const midCol = (r.items[0].col + r.items[r.items.length - 1].col) / 2;
+      let bestRun: HTMLButtonElement[] | null = null;
+      let bestDist = Infinity;
+      for (let i = 0; i <= r.items.length - needed; i++) {
+        let contiguous = true;
+        for (let k = 1; k < needed; k++) {
+          if (r.items[i + k].col !== r.items[i + k - 1].col + 1) {
+            contiguous = false;
+            break;
+          }
+        }
+        if (!contiguous) continue;
+        const runMid = (r.items[i].col + r.items[i + needed - 1].col) / 2;
+        const dist = Math.abs(runMid - midCol);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestRun = r.items.slice(i, i + needed).map((x) => x.btn);
+        }
+      }
+      if (bestRun) return bestRun;
+    }
+
+    // Fallback: best-ranked row(s) closest to center
+    const flat: HTMLButtonElement[] = [];
+    for (const r of rankedRows) {
+      const midCol = (r.items[0].col + r.items[r.items.length - 1].col) / 2;
+      const sorted = [...r.items].sort((a, b) => Math.abs(a.col - midCol) - Math.abs(b.col - midCol));
+      for (const item of sorted) {
+        flat.push(item.btn);
+        if (flat.length >= needed) return flat;
+      }
+    }
+    return flat;
+  };
+
   let toClick: HTMLButtonElement[] = [];
   if (job.seatIds.length > 0 && job.seatIds.every((id) => availMap.has(id.toUpperCase()))) {
     toClick = job.seatIds.map((id) => availMap.get(id.toUpperCase())!);
@@ -1236,19 +1315,23 @@ async function resumeDomBookingIfPending(): Promise<void> {
   ) {
     toClick = job.secondarySeatIds.map((id) => availMap.get(id.toUpperCase())!);
   } else {
-    toClick = availableButtons
-      .filter((b) => {
-        if (job.category === 'any') return true;
-        return (b.getAttribute('data-category') ?? '').toLowerCase() === job.category.toLowerCase();
-      })
-      .slice(0, job.count);
-    if (toClick.length < job.count && job.fallbackToAnyCategory) {
-      toClick = availableButtons.slice(0, job.count);
-    }
+    toClick = pickBestDomButtons(
+      availableButtons,
+      job.count,
+      job.category,
+      job.zone,
+      job.fallbackToAnyCategory
+    );
   }
 
   if (toClick.length === 0) {
     reportContentError('No Open Seats in DOM', 'All matching seats were taken on the seat map.', 'content', true);
+    void chrome.runtime
+      .sendMessage({
+        type: 'DOM_BOOKING_FAILED_RESUME_SNIPER',
+        payload: { showId: job.showId, reason: 'No Open Seats in DOM' },
+      })
+      .catch(() => {});
     return;
   }
 
@@ -1399,7 +1482,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
           nextClicked.push(id);
         }
       }
-      // If any original seat was sold while completing Turnstile, pick next available seats in DOM
+      // If any original seat was sold while completing Turnstile, pick next best zone/contiguous seats in DOM
       if (selectedCount < job.count) {
         const freshOpen = Array.from(
           document.querySelectorAll<HTMLButtonElement>('[role="grid"] button[role="gridcell"][data-seat-id]')
@@ -1409,17 +1492,14 @@ async function resumeDomBookingIfPending(): Promise<void> {
             !b.disabled &&
             !nextClicked.includes(b.getAttribute('data-seat-id') ?? '')
         );
-        const preferred = freshOpen.filter(
-          (b) =>
-            job.category === 'any' ||
-            (b.getAttribute('data-category') ?? '').toLowerCase() === job.category.toLowerCase()
+        const replacements = pickBestDomButtons(
+          freshOpen,
+          job.count - selectedCount,
+          job.category,
+          job.zone,
+          job.fallbackToAnyCategory
         );
-        const pool = preferred.length >= job.count - selectedCount
-          ? preferred
-          : job.fallbackToAnyCategory
-            ? freshOpen
-            : preferred;
-        for (const fallbackBtn of pool.slice(0, job.count - selectedCount)) {
+        for (const fallbackBtn of replacements) {
           fallbackBtn.click();
           const fid = fallbackBtn.getAttribute('data-seat-id') ?? '';
           if (fid) nextClicked.push(fid);
@@ -1439,6 +1519,12 @@ async function resumeDomBookingIfPending(): Promise<void> {
       'checkout',
       true
     );
+    void chrome.runtime
+      .sendMessage({
+        type: 'DOM_BOOKING_FAILED_RESUME_SNIPER',
+        payload: { showId: job.showId, reason: holdError ?? 'Checkout Navigation Timeout' },
+      })
+      .catch(() => {});
     return;
   }
 }

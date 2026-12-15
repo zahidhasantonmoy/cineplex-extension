@@ -30,6 +30,7 @@ const EARLY_PREWARM_ALARM_NAME = 'sc_drop_prewarm_early';
 const LAUNCH_ALARM_NAME = 'sc_drop_launch';
 
 const SNIPER_STATE_KEY = 'sc_sniper_active_prefs';
+const LAST_SNIPER_PREFS_KEY = 'sc_sniper_last_prefs';
 const SNIPER_TELEMETRY_KEY = 'sc_sniper_telemetry';
 const SCHEDULE_STATE_KEY = 'sc_scheduled_drop_v1';
 const PAYMENT_HANDOFF_KEY = 'sc_payment_handoff';
@@ -49,6 +50,76 @@ const WORKER_ID = `sw-${Math.random().toString(36).slice(2, 8)}`;
 const loginWatchTabs = new Set<number>();
 let burstTimerId: ReturnType<typeof setTimeout> | null = null;
 let precisionLaunchTimerId: ReturnType<typeof setTimeout> | null = null;
+let keepAliveHeartbeatId: ReturnType<typeof setInterval> | null = null;
+let holdAutoExtendTimerId: ReturnType<typeof setInterval> | null = null;
+const extendedHoldTicketIds = new Set<string>();
+const temporarilySkippedShows = new Map<string, number>();
+let cachedActiveMovies: { data: Awaited<ReturnType<typeof fetchActiveMovies>>; at: number } | null = null;
+
+function stopKeepAliveHeartbeat(): void {
+  if (keepAliveHeartbeatId !== null) {
+    clearInterval(keepAliveHeartbeatId);
+    keepAliveHeartbeatId = null;
+  }
+}
+
+function startKeepAliveHeartbeat(): void {
+  if (keepAliveHeartbeatId !== null) return;
+  keepAliveHeartbeatId = setInterval(() => {
+    void chrome.storage.session.get(SNIPER_STATE_KEY).catch(() => null);
+  }, 18_000);
+}
+
+async function extendActiveHoldOnce(hold: ActiveHold): Promise<boolean> {
+  if (extendedHoldTicketIds.has(hold.ticketId)) return false;
+  const auth = await checkAuthDirect().catch(() => ({ authenticated: false, accessToken: undefined }));
+  if (!auth.authenticated || !auth.accessToken) return false;
+  try {
+    const res = await fetch(`${API_BASE}/inventory/api/shows/${hold.showId}/extend-lock`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        Authorization: `Bearer ${auth.accessToken}`,
+      },
+      body: JSON.stringify({ ticketId: hold.ticketId, seatIds: hold.seatIds }),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => ({}))) as { extendedUntil?: string };
+    if (!data.extendedUntil) return false;
+    extendedHoldTicketIds.add(hold.ticketId);
+    const updatedHold: ActiveHold = { ...hold, expiresAt: data.extendedUntil };
+    await chrome.storage.local.set({ [ACTIVE_HOLD_KEY]: updatedHold });
+    const hRes = await chrome.storage.session.get(PAYMENT_HANDOFF_KEY);
+    const currHandoff = hRes[PAYMENT_HANDOFF_KEY] as PaymentHandoffState | undefined;
+    if (currHandoff) {
+      await chrome.storage.session.set({
+        [PAYMENT_HANDOFF_KEY]: { ...currHandoff, expiresAt: data.extendedUntil, updatedAt: Date.now() },
+      });
+    }
+    await appendAudit('info', 'HOLD_EXTENDED', `Auto-extended hold for ${hold.seatIds.join(', ')} until ${data.extendedUntil}.`);
+    notifyUser('Seat Hold Extended!', `Extended hold for ${hold.seatIds.join(', ')} so you can finish paying.`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ensureHoldAutoExtendWatcher(): void {
+  if (holdAutoExtendTimerId !== null) return;
+  holdAutoExtendTimerId = setInterval(() => {
+    void (async () => {
+      const { activeHold } = await loadOrdersState();
+      if (!activeHold) return;
+      const remainingMs = Date.parse(activeHold.expiresAt) - Date.now();
+      if (remainingMs > 15_000 && remainingMs <= 90_000 && !extendedHoldTicketIds.has(activeHold.ticketId)) {
+        await extendActiveHoldOnce(activeHold);
+      }
+    })().catch(() => null);
+  }, 15_000);
+}
+ensureHoldAutoExtendWatcher();
 let sniperRunningTick = false;
 let ordersRunningTick = false;
 
@@ -377,6 +448,7 @@ async function cancelSchedule(): Promise<void> {
     clearTimeout(precisionLaunchTimerId);
     precisionLaunchTimerId = null;
   }
+  stopKeepAliveHeartbeat();
   await chrome.alarms.clear(PREWARM_ALARM_NAME);
   await chrome.alarms.clear(EARLY_PREWARM_ALARM_NAME);
   await chrome.alarms.clear(LAUNCH_ALARM_NAME);
@@ -451,6 +523,7 @@ async function armScheduleAlarms(sched: ScheduledDropState): Promise<void> {
     clearTimeout(precisionLaunchTimerId);
     precisionLaunchTimerId = null;
   }
+  stopKeepAliveHeartbeat();
   await chrome.alarms.clear(PREWARM_ALARM_NAME);
   await chrome.alarms.clear(EARLY_PREWARM_ALARM_NAME);
   await chrome.alarms.clear(LAUNCH_ALARM_NAME);
@@ -480,8 +553,10 @@ async function armScheduleAlarms(sched: ScheduledDropState): Promise<void> {
       await triggerReauthFlow('Drop launching soon & session expired — please Sign In!');
     }
     const leadMs = Math.max(0, Math.min(3000, Math.round(sched.prefs.preFireLeadMs ?? 350)));
+    startKeepAliveHeartbeat();
     precisionLaunchTimerId = setTimeout(() => {
       precisionLaunchTimerId = null;
+      stopKeepAliveHeartbeat();
       void triggerScheduledLaunch();
     }, Math.max(0, localLaunchAt - leadMs - Date.now()));
   }
@@ -972,11 +1047,28 @@ async function runSniperTick(): Promise<void> {
     let keywordMovieIds: string[] = [];
     let showsPool = shows;
     if (prefs.titleKeyword?.trim()) {
-      const movies = await fetchActiveMovies();
+      const useCache =
+        shows.length > 0 && cachedActiveMovies && Date.now() - cachedActiveMovies.at < 15_000;
+      const movies = useCache ? cachedActiveMovies!.data : await fetchActiveMovies();
+      if (!useCache) {
+        cachedActiveMovies = { data: movies, at: Date.now() };
+      }
       keywordMovieIds = resolveKeywordMovieIds(movies, prefs.titleKeyword);
       if (keywordMovieIds.length > 0 || shows.length === 0) {
         // movieId-scoped fetch can hide newly-released or renamed movies; fetch full live pool
         showsPool = await fetchShows();
+      }
+    }
+
+    // Filter out shows that just failed DOM hold in the last 60s (if alternatives exist)
+    const nowSkipCheck = Date.now();
+    for (const [sid, exp] of temporarilySkippedShows.entries()) {
+      if (exp <= nowSkipCheck) temporarilySkippedShows.delete(sid);
+    }
+    if (temporarilySkippedShows.size > 0) {
+      const nonSkipped = showsPool.filter((s) => !temporarilySkippedShows.has(s.id));
+      if (nonSkipped.length > 0) {
+        showsPool = nonSkipped;
       }
     }
 
@@ -1164,7 +1256,7 @@ async function runSniperTick(): Promise<void> {
       lastStatus: `Error: ${errMsg}`,
     });
     await broadcastRuntimeError('Drop Watcher Error', errMsg, 'sniper', false);
-    const rateLimited = /\((429|503)\)/.test(errMsg);
+    const rateLimited = /\((429|502|503|504)\)/.test(errMsg);
     if (prefs) {
       clearBurstTimer();
       // 429/503: back off (350ms-1.5s jitter, grows with consecutive errors) so we don't get banned at T+0
@@ -1184,7 +1276,10 @@ async function runSniperTick(): Promise<void> {
 }
 
 async function activateSniper(prefs: BookingPreferences): Promise<void> {
-  await chrome.storage.session.set({ [SNIPER_STATE_KEY]: prefs });
+  await chrome.storage.session.set({
+    [SNIPER_STATE_KEY]: prefs,
+    [LAST_SNIPER_PREFS_KEY]: prefs,
+  });
   await syncKeepAwake();
   await publishTelemetry({
     active: true,
@@ -1728,6 +1823,45 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         sendResponse({ ok: true, targetEpochMs: sched?.targetEpochMs ?? null });
       })
       .catch(() => sendResponse({ ok: false, targetEpochMs: null }));
+    return true;
+  }
+
+  if (message?.type === 'DOM_BOOKING_FAILED_RESUME_SNIPER') {
+    const p = (message.payload ?? {}) as { showId?: string; reason?: string };
+    void (async () => {
+      if (p.showId) {
+        temporarilySkippedShows.set(p.showId, Date.now() + 60_000);
+      }
+      const { activeHold } = await loadOrdersState();
+      if (activeHold && Date.parse(activeHold.expiresAt) > Date.now()) return;
+      const res = await chrome.storage.session.get(LAST_SNIPER_PREFS_KEY);
+      const lastPrefs = res[LAST_SNIPER_PREFS_KEY] as BookingPreferences | undefined;
+      if (lastPrefs) {
+        await appendAudit(
+          'warn',
+          'DOM_FAILED_SNIPER_RESUMED',
+          `DOM fallback failed (${p.reason ?? 'sold out'}) — skipping show for 60s and resuming Sniper for next show/branch.`
+        );
+        await activateSniper({
+          ...lastPrefs,
+          burstMode: true,
+          burstUntilMs: Date.now() + 180_000,
+        });
+      }
+    })();
+    return false;
+  }
+
+  if (message?.type === 'EXTEND_ACTIVE_HOLD') {
+    void (async () => {
+      const { activeHold } = await loadOrdersState();
+      if (!activeHold) {
+        sendResponse({ ok: false, error: 'No active hold to extend.' });
+        return;
+      }
+      const ok = await extendActiveHoldOnce(activeHold);
+      sendResponse({ ok });
+    })();
     return true;
   }
 
