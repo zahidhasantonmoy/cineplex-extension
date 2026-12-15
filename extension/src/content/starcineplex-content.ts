@@ -1239,7 +1239,9 @@ async function resumeDomBookingIfPending(): Promise<void> {
     const deadline = Date.now() + 90_000;
     while (Date.now() < deadline) {
       if (hasTurnstileToken()) {
-        showHud('dom', 'Security Check Verified!', 'Clicking Continue & proceeding to Checkout...', 'success');
+        showHud('dom', 'Security Check Verified!', 'Waiting for page sync & proceeding to Checkout...', 'success');
+        // Allow React's Turnstile onSuccess callback to commit token state before clicking Continue
+        await new Promise((r) => setTimeout(r, 350));
         break;
       }
       await new Promise((r) => setTimeout(r, 40));
@@ -1255,8 +1257,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
     }
   }
 
-  // Wait for Continue button to become enabled, then click -> /checkout?lang=en
-  const continueBtn = await waitForElement<HTMLButtonElement>(() => {
+  const findContinueBtn = () => {
     const b =
       document.querySelector<HTMLButtonElement>('button[aria-label^="Proceed to checkout"]') ??
       Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((el) =>
@@ -1264,34 +1265,70 @@ async function resumeDomBookingIfPending(): Promise<void> {
       ) ??
       null;
     return b && !b.disabled ? b : null;
-  }, 8_000);
+  };
 
-  if (continueBtn) {
+  const getHoldErrorBanner = (): string | null => {
+    const text = document.body?.innerText ?? '';
+    const m = /We could not hold[^\n.]+(?:\.[^\n]+)?/i.exec(text);
+    return m ? m[0].trim() : null;
+  };
+
+  // Up to 2 attempts: if Star Cineplex rejects the first Continue right after Turnstile
+  // ("We could not hold ... Please tap the seat again, then Continue"), re-tap seats & Continue once.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const continueBtn = await waitForElement<HTMLButtonElement>(findContinueBtn, 8_000);
+    if (!continueBtn) {
+      reportContentError(
+        'Continue Button Disabled',
+        'Could not click Continue on /seats — verify seat selection or login state.',
+        'content',
+        true
+      );
+      return;
+    }
+
     showHud('dom', 'Clicking Continue', `Proceeding to /checkout with ${clickedIds.join(', ')}...`, 'success');
     continueBtn.click();
 
-    // Next.js App Router navigates client-side (/seats -> /checkout) without reloading content.js!
-    const navDeadline = Date.now() + 10_000;
+    const navDeadline = Date.now() + 8_000;
+    let holdError: string | null = null;
     while (Date.now() < navDeadline) {
       if (window.location.pathname.startsWith('/checkout')) {
         checkPendingCheckoutOnLoad();
         return;
       }
-      await new Promise((r) => setTimeout(r, 40));
+      holdError = getHoldErrorBanner();
+      if (holdError) break;
+      await new Promise((r) => setTimeout(r, 80));
     }
+
+    if (holdError && attempt === 1 && hasTurnstileToken()) {
+      showHud('dom', 'Re-tapping Seats', `${holdError} — re-selecting ${clickedIds.join(', ')}...`, 'warn');
+      for (const id of clickedIds) {
+        const btn = document.querySelector<HTMLButtonElement>(
+          `[role="grid"] button[role="gridcell"][data-seat-id="${id}"]`
+        );
+        if (btn && !btn.disabled) {
+          const isSelected =
+            btn.getAttribute('aria-pressed') === 'true' ||
+            btn.getAttribute('data-seat-state') === 'selected';
+          if (!isSelected) {
+            btn.click();
+            await new Promise((r) => setTimeout(r, 80));
+          }
+        }
+      }
+      await new Promise((r) => setTimeout(r, 250));
+      continue;
+    }
+
     reportContentError(
-      'Checkout Navigation Timeout',
-      'Clicked Continue on /seats, but /checkout did not load within 10s.',
+      holdError ? 'Seat Hold Rejected on /seats' : 'Checkout Navigation Timeout',
+      holdError ?? 'Clicked Continue on /seats, but /checkout did not load within 8s.',
       'checkout',
       true
     );
-  } else {
-    reportContentError(
-      'Continue Button Disabled',
-      'Could not click Continue on /seats — verify seat selection or login state.',
-      'content',
-      true
-    );
+    return;
   }
 }
 
