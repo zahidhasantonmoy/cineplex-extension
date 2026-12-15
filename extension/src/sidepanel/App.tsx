@@ -26,6 +26,7 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Ticket,
   Timer,
   Trash2,
   Volume2,
@@ -2886,6 +2887,96 @@ export function App() {
             </section>
           )}
         </div>
+
+        {/* Pre-Confirm Summary — right before Step 6 Auto-Book Mode */}
+        {(() => {
+          const summaryVenue =
+            venues.find((v) => v.id === (selectedShow?.venueId ?? prefs.venueId)) ?? null;
+          const summaryHall = selectedShow
+            ? halls.find((h) => h.id === selectedShow.hallId) ?? null
+            : null;
+          const summarySeats =
+            seatPreview?.seatIds && seatPreview.seatIds.length > 0
+              ? seatPreview.seatIds
+              : prefs.manualSeatIds;
+          const summaryTitle =
+            selectedMovie?.title?.en ??
+            selectedMovie?.title?.bn ??
+            (prefs.titleKeyword ? `Keyword: ${prefs.titleKeyword}` : 'Not selected');
+
+          return (
+            <section
+              data-testid="pre-confirm-summary"
+              className="space-y-2.5 rounded-2xl border border-amber-400/40 bg-zinc-900/85 p-3.5 shadow-md"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="flex items-center gap-1.5 text-xs font-bold tracking-wide text-amber-300 uppercase">
+                  <Ticket className="h-4 w-4 text-amber-400" /> Review Before Start
+                </h2>
+                <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] font-semibold text-zinc-300">
+                  {prefs.paymentMethod === 'sslcommerz-banglaqr' ? 'Bangla QR' : 'Card / SSLCommerz'}
+                </span>
+              </div>
+
+              <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/80 p-3 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-zinc-400">Movie</span>
+                  <span className="text-right text-sm font-bold text-white">{summaryTitle}</span>
+                </div>
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-zinc-400">Branch</span>
+                  <span className="text-right font-medium text-zinc-100">
+                    {summaryVenue?.name?.en ?? summaryVenue?.shortCode ?? 'Any Branch'}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-zinc-400">Show</span>
+                  <span className="text-right font-mono text-zinc-200">
+                    {selectedShow
+                      ? `${selectedShow.date} · ${formatShowTime12h(selectedShow.time)}${
+                          summaryHall?.name?.en ? ` · ${summaryHall.name.en}` : ''
+                        } · ${selectedShow.format}`
+                      : `${prefs.date || 'Next available'} · ${prefs.timeWindow.toUpperCase()}`}
+                  </span>
+                </div>
+                <div className="flex items-start justify-between gap-2">
+                  <span className="text-zinc-400">Phone</span>
+                  <span className="font-mono text-zinc-200">{trimmedPhone || 'Not set'}</span>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800/80 pt-2">
+                  <div className="space-y-1">
+                    <p className="font-mono text-[11px] font-semibold uppercase text-amber-300">
+                      Seats ({prefs.seatCount} × {prefs.category === 'any' ? 'Any' : prefs.category} ·{' '}
+                      {prefs.zone})
+                    </p>
+                    {summarySeats.length > 0 ? (
+                      <div className="flex flex-wrap gap-1.5">
+                        {summarySeats.map((seat) => (
+                          <span
+                            key={seat}
+                            className="rounded-md border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 font-mono text-sm font-extrabold text-amber-100"
+                          >
+                            {seat}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-zinc-400">Auto-select best seats on drop</p>
+                    )}
+                  </div>
+
+                  <div className="text-right">
+                    <p className="font-mono text-[10px] uppercase text-zinc-400">Est. Total</p>
+                    <p className="font-mono text-lg font-extrabold text-amber-300">
+                      {seatPreview?.totalPaisa ? formatBdt(seatPreview.totalPaisa) : 'TBD'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </section>
+          );
+        })()}
 
         {/* STEP 6 (At Bottom, right above CTA) — Auto-Book Mode: Start Now vs Schedule Later */}
         <section
