@@ -122,8 +122,8 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
 
   const preferredDate = dateMode === 'exact' ? rawPreferredDate : undefined;
 
-  const passesBase = (s: Showtime) =>
-    matchesHall(s.hallId, hallFilter) &&
+  const passesBase = (s: Showtime, enforceHall: boolean) =>
+    (!enforceHall || matchesHall(s.hallId, hallFilter)) &&
     isShowBookable(s, now) &&
     s.availableSeats >= Math.max(1, minSeats) &&
     (dateMode !== 'weekend' || isWeekendDate(s.date));
@@ -132,14 +132,23 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
     formatRank(a.format, formatPriority) - formatRank(b.format, formatPriority) ||
     `${a.date}T${a.time}`.localeCompare(`${b.date}T${b.time}`);
 
-  let bookableForMovie = shows
-    .filter((s) => (!movieId || s.movieId === movieId) && passesBase(s))
-    .sort(sortShows);
-
-  if (bookableForMovie.length === 0 && keywordMovieIds.length > 0) {
-    bookableForMovie = shows
-      .filter((s) => keywordMovieIds.includes(s.movieId) && passesBase(s))
+  const filterForMovie = (enforceHall: boolean) => {
+    let list = shows
+      .filter((s) => (!movieId || s.movieId === movieId) && passesBase(s, enforceHall))
       .sort(sortShows);
+    if (list.length === 0 && keywordMovieIds.length > 0) {
+      list = shows
+        .filter((s) => keywordMovieIds.includes(s.movieId) && passesBase(s, enforceHall))
+        .sort(sortShows);
+    }
+    return list;
+  };
+
+  let hallRelaxed = false;
+  let bookableForMovie = filterForMovie(true);
+  if (bookableForMovie.length === 0 && cascadeFallback && hallFilter.trim()) {
+    bookableForMovie = filterForMovie(false);
+    hallRelaxed = bookableForMovie.length > 0;
   }
 
   if (bookableForMovie.length === 0) return null;
@@ -156,10 +165,22 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
     }
   }
 
-  // 1. Tier 1: Primary branch + preferred date + preferred time window
-  const primaryShows = primaryVenueId
+  // 1. Tier 1: Primary branch + preferred date + preferred time window (try preferred hall first)
+  let primaryShows = primaryVenueId
     ? bookableForMovie.filter((s) => s.venueId === primaryVenueId)
     : bookableForMovie;
+
+  if (primaryShows.length === 0 && cascadeFallback && hallFilter.trim() && !hallRelaxed) {
+    const relaxedAll = filterForMovie(false);
+    const relaxedPrimary = primaryVenueId
+      ? relaxedAll.filter((s) => s.venueId === primaryVenueId)
+      : relaxedAll;
+    if (relaxedPrimary.length > 0) {
+      bookableForMovie = relaxedAll;
+      primaryShows = relaxedPrimary;
+      hallRelaxed = true;
+    }
+  }
 
   const tier1 = primaryShows.find(
     (s) =>
@@ -170,8 +191,10 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
   if (tier1) {
     return {
       show: tier1,
-      tier: 'tier1-primary-slot',
-      reason: `Matched primary branch & preferred slot (${tier1.date} ${tier1.time} ${tier1.format})`,
+      tier: hallRelaxed ? 'tier2-primary-any-time' : 'tier1-primary-slot',
+      reason: hallRelaxed
+        ? `Preferred hall unavailable — matched another hall on primary branch (${tier1.date} ${tier1.time} ${tier1.format})`
+        : `Matched primary branch & preferred slot (${tier1.date} ${tier1.time} ${tier1.format})`,
     };
   }
 
@@ -184,8 +207,19 @@ export function findBestShowtimeCascade(options: ShowMatchOptions): ShowMatchRes
     return {
       show: fallbackPrimary,
       tier: 'tier2-primary-any-time',
-      reason: `Cascade fallback on primary branch (${fallbackPrimary.date} ${fallbackPrimary.time} ${fallbackPrimary.format})`,
+      reason: hallRelaxed
+        ? `Hall & slot fallback on primary branch (${fallbackPrimary.date} ${fallbackPrimary.time} ${fallbackPrimary.format})`
+        : `Cascade fallback on primary branch (${fallbackPrimary.date} ${fallbackPrimary.time} ${fallbackPrimary.format})`,
     };
+  }
+
+  // If primary branch had zero shows, also relax hallFilter before checking backup branches
+  if (hallFilter.trim() && !hallRelaxed) {
+    const relaxedAll = filterForMovie(false);
+    if (relaxedAll.length > 0) {
+      bookableForMovie = relaxedAll;
+      hallRelaxed = true;
+    }
   }
 
   // 3. Tier 4: User-selected Backup Branches ONLY (strictly respects user's chosen branches)

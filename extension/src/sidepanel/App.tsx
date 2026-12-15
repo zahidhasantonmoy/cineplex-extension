@@ -2851,11 +2851,43 @@ export function App() {
                 const matchedHall = matchedShow
                   ? halls.find((h) => h.id === matchedShow.hallId)
                   : null;
+                const actualSeatIds = paymentHandoff.seatIds?.length
+                  ? paymentHandoff.seatIds
+                  : activeHold?.seatIds;
+                const fallbackChanges: string[] = [...(paymentHandoff.fallbackChanges ?? [])];
+
+                if (prefs.venueId && matchedShow && matchedShow.venueId !== prefs.venueId) {
+                  const prefVenue = venues.find((v) => v.id === prefs.venueId);
+                  fallbackChanges.push(
+                    `Branch: ${prefVenue?.shortCode ?? prefVenue?.name?.en ?? 'Preferred'} → ${
+                      matchedVenue?.name?.en ?? matchedVenue?.shortCode ?? 'Other'
+                    }`
+                  );
+                }
+                if (prefs.hallFilter && matchedShow && matchedShow.hallId !== prefs.hallFilter) {
+                  const prefHall = halls.find((h) => h.id === prefs.hallFilter);
+                  fallbackChanges.push(
+                    `Hall: ${prefHall?.name?.en ?? 'Preferred'} → ${matchedHall?.name?.en ?? 'Other Hall'}`
+                  );
+                }
+                if (prefs.manualSeatIds.length > 0 && actualSeatIds && actualSeatIds.length > 0) {
+                  const prefSet = new Set(prefs.manualSeatIds.map((s) => s.toUpperCase()));
+                  const sameSeats =
+                    actualSeatIds.length === prefSet.size &&
+                    actualSeatIds.every((s) => prefSet.has(s.toUpperCase()));
+                  if (!sameSeats) {
+                    fallbackChanges.push(
+                      `Seats: ${prefs.manualSeatIds.join(', ')} → ${actualSeatIds.join(', ')}`
+                    );
+                  }
+                }
+                if (prefs.date && matchedShow && matchedShow.date !== prefs.date) {
+                  fallbackChanges.push(`Date: ${prefs.date} → ${matchedShow.date}`);
+                }
+
                 return {
                   ...paymentHandoff,
-                  seatIds: paymentHandoff.seatIds?.length
-                    ? paymentHandoff.seatIds
-                    : activeHold?.seatIds,
+                  seatIds: actualSeatIds,
                   amountPaisa: paymentHandoff.amountPaisa || activeHold?.totalPaisa || undefined,
                   seatCategory:
                     paymentHandoff.seatCategory ??
@@ -2873,6 +2905,7 @@ export function App() {
                   format: paymentHandoff.format ?? matchedShow?.format,
                   showDate: paymentHandoff.showDate ?? matchedShow?.date ?? prefs.date,
                   showTime: paymentHandoff.showTime ?? matchedShow?.time,
+                  fallbackChanges: fallbackChanges.length > 0 ? fallbackChanges : undefined,
                 };
               })()}
               nowMs={nowMs}

@@ -248,6 +248,8 @@ export interface PaymentHandoffState {
   format?: string;
   showDate?: string;
   showTime?: string;
+  /** Human-readable notes when locked branch/hall/seats differed from user's preferred selection. */
+  fallbackChanges?: string[];
 }
 
 export interface SniperTelemetry {

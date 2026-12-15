@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Check,
   CheckCircle2,
@@ -208,6 +209,24 @@ export function PaymentHandoffCard({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Explicit Alert if Fallback Changed Branch / Hall / Seats / Date */}
+      {handoff.fallbackChanges && handoff.fallbackChanges.length > 0 && (
+        <div
+          data-testid="payment-fallback-warning"
+          className="space-y-1 rounded-xl border border-rose-500/50 bg-rose-950/40 p-2.5 text-xs text-rose-100"
+        >
+          <p className="flex items-center gap-1.5 font-bold text-rose-300">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            Changed From Your Preference — Verify Before Paying
+          </p>
+          <ul className="list-disc space-y-0.5 pl-4 font-mono text-[11px] text-rose-100">
+            {handoff.fallbackChanges.map((change) => (
+              <li key={change}>{change}</li>
+            ))}
+          </ul>
         </div>
       )}
 
