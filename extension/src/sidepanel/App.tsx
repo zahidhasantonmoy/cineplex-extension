@@ -1883,8 +1883,10 @@ export function App() {
                   ...p,
                   venueId: nextId,
                   backupVenueIds: p.backupVenueIds.filter((id) => id !== nextId),
+                  hallFilter: '',
                   showId: '',
                   manualSeatIds: [],
+                  secondarySeatIds: [],
                 }));
               }}
               className="w-full rounded-xl border border-zinc-700/80 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none transition focus:border-amber-400 focus:ring-2 focus:ring-amber-400/20"
@@ -2093,8 +2095,10 @@ export function App() {
                           ...p,
                           venueId: venue.id,
                           backupVenueIds: p.backupVenueIds.filter((id) => id !== venue.id),
+                          hallFilter: '',
                           showId: '',
                           manualSeatIds: [],
+                          secondarySeatIds: [],
                         }))
                       }
                       className="rounded-md border border-amber-400/50 bg-amber-400/10 px-2 py-1 font-mono text-[10px] font-semibold text-amber-300 hover:bg-amber-400/20"
@@ -2866,9 +2870,12 @@ export function App() {
                 }
                 if (prefs.hallFilter && matchedShow && matchedShow.hallId !== prefs.hallFilter) {
                   const prefHall = halls.find((h) => h.id === prefs.hallFilter);
-                  fallbackChanges.push(
-                    `Hall: ${prefHall?.name?.en ?? 'Preferred'} → ${matchedHall?.name?.en ?? 'Other Hall'}`
-                  );
+                  // Only flag hall mismatch if prefHall belongs to the same preferred venue
+                  if (!prefHall || !prefs.venueId || prefHall.venueId === prefs.venueId) {
+                    fallbackChanges.push(
+                      `Hall: ${prefHall?.name?.en ?? 'Preferred'} → ${matchedHall?.name?.en ?? 'Other Hall'}`
+                    );
+                  }
                 }
                 if (prefs.manualSeatIds.length > 0 && actualSeatIds && actualSeatIds.length > 0) {
                   const prefSet = new Set(prefs.manualSeatIds.map((s) => s.toUpperCase()));
