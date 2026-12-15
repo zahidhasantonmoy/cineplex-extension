@@ -1418,17 +1418,47 @@ async function resumeDomBookingIfPending(): Promise<void> {
     await new Promise((r) => setTimeout(r, 350));
   }
 
-  // Click target seats AFTER Turnstile is verified so Star Cineplex holds them cleanly
+  // Re-query fresh seat buttons from the live DOM AFTER Turnstile finishes (React re-renders can detach old refs!)
   const clickedIds: string[] = [];
-  for (const btn of toClick) {
-    if (!btn.isConnected || btn.disabled || btn.getAttribute('data-seat-state') === 'sold') continue;
-    const seatId = btn.getAttribute('data-seat-id') ?? '';
+  for (const seatId of plannedIds) {
+    const btn = document.querySelector<HTMLButtonElement>(
+      `[role="grid"] button[role="gridcell"][data-seat-id="${seatId}"]`
+    );
+    if (!btn || btn.disabled || btn.getAttribute('data-seat-state') === 'sold') continue;
     clickedIds.push(seatId);
     btn.scrollIntoView({ block: 'nearest' });
     btn.style.outline = '2px solid #fbbf24';
     showHud('dom', `Selecting Seat ${seatId}`, `Locking ${clickedIds.join(', ')} in DOM...`, 'info');
     btn.click();
     await new Promise((r) => setTimeout(r, 120));
+  }
+
+  // If planned seats were sold during Turnstile wait, pick fresh best seats from live DOM
+  if (clickedIds.length < job.count) {
+    const liveOpen = Array.from(
+      document.querySelectorAll<HTMLButtonElement>('[role="grid"] button[role="gridcell"][data-seat-id]')
+    ).filter(
+      (b) =>
+        b.getAttribute('data-seat-state') === 'available' &&
+        !b.disabled &&
+        !clickedIds.includes(b.getAttribute('data-seat-id') ?? '')
+    );
+    const extras = pickBestDomButtons(
+      liveOpen,
+      job.count - clickedIds.length,
+      job.category,
+      job.zone,
+      job.fallbackToAnyCategory
+    );
+    for (const extraBtn of extras) {
+      const eid = extraBtn.getAttribute('data-seat-id') ?? '';
+      if (!eid) continue;
+      clickedIds.push(eid);
+      extraBtn.scrollIntoView({ block: 'nearest' });
+      extraBtn.style.outline = '2px solid #fbbf24';
+      extraBtn.click();
+      await new Promise((r) => setTimeout(r, 120));
+    }
   }
 
   const findContinueBtn = () => {
@@ -1494,7 +1524,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
       await new Promise((r) => setTimeout(r, 80));
     }
 
-    if (holdError && attempt < 3 && hasTurnstileToken()) {
+    if (holdError && attempt < 3 && (hasTurnstileToken() || !hasVisibleTurnstileWidget())) {
       showHud('dom', 'Re-tapping Seats', `${holdError} — re-selecting seats...`, 'warn');
       let selectedCount = 0;
       const nextClicked: string[] = [];
