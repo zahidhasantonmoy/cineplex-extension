@@ -524,6 +524,9 @@ export function App() {
       ) {
         void refreshOrders();
       }
+      if (area === 'session' && changes.sc_payment_handoff?.newValue) {
+        setPaymentHandoff(changes.sc_payment_handoff.newValue as PaymentHandoffState);
+      }
     };
     chrome.storage.onChanged.addListener(onChanged);
     return () => chrome.storage.onChanged.removeListener(onChanged);
@@ -2827,7 +2830,7 @@ export function App() {
           {paymentHandoff ? (
             <PaymentHandoffCard
               handoff={(() => {
-                const holdShowId = activeHold?.showId;
+                const holdShowId = paymentHandoff.showId ?? activeHold?.showId;
                 const matchedShow =
                   (holdShowId ? shows.find((s) => s.id === holdShowId) : null) ?? selectedShow;
                 const matchedMovie = matchedShow

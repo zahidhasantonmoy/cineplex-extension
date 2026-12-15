@@ -495,20 +495,69 @@ async function monitorBanglaQrOnReturnPage(): Promise<void> {
       amountPaisa?: number;
       payByUtc?: string;
       status?: string;
+      seatIds?: string[];
+      seats?: Array<string | { seatId?: string; label?: string }>;
+      showId?: string;
+      lockTicketId?: string;
+      bookingId?: string;
     };
   };
 
   let lockTicketId: string | undefined;
+  let showId: string | undefined;
+  let seatIds: string[] = [];
+  let seatCategory: string | undefined;
+  let movieTitle: string | undefined;
+  let venueName: string | undefined;
+  let hallName: string | undefined;
+  let format: string | undefined;
+  let showDate: string | undefined;
+  let showTime: string | undefined;
+
+  const extractSeatList = (raw: unknown): string[] => {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          const o = item as { label?: string; seatId?: string; row?: string; column?: number | string };
+          if (o.label) return String(o.label).trim();
+          if (o.seatId) return String(o.seatId).trim();
+          if (o.row && o.column !== undefined) return `${o.row}${o.column}`;
+        }
+        return '';
+      })
+      .filter(Boolean);
+  };
+
   try {
     const rawCheckout = sessionStorage.getItem('tenant-direct-checkout');
     if (rawCheckout) {
-      lockTicketId = (JSON.parse(rawCheckout) as { lockTicketId?: string }).lockTicketId;
+      const parsed = JSON.parse(rawCheckout) as Record<string, unknown>;
+      if (typeof parsed.lockTicketId === 'string') lockTicketId = parsed.lockTicketId;
+      if (typeof parsed.showId === 'string') showId = parsed.showId;
+      if (typeof parsed.category === 'string') seatCategory = parsed.category;
+      if (typeof parsed.movieTitle === 'string') movieTitle = parsed.movieTitle;
+      if (typeof parsed.venueName === 'string') venueName = parsed.venueName;
+      if (typeof parsed.hallName === 'string') hallName = parsed.hallName;
+      if (typeof parsed.format === 'string') format = parsed.format;
+      if (typeof parsed.showDate === 'string') showDate = parsed.showDate;
+      if (typeof parsed.showTime === 'string') showTime = parsed.showTime;
+      seatIds = extractSeatList(parsed.seatIds ?? parsed.seats);
     }
   } catch {
     // ignore
   }
 
   const initial = await fetchQrStatus().catch(() => null);
+  if (initial) {
+    if (!lockTicketId) lockTicketId = initial.lockTicketId ?? initial.bookingId;
+    if (!showId) showId = initial.showId;
+    if (seatIds.length === 0) {
+      seatIds = extractSeatList(initial.seatIds ?? initial.seats);
+    }
+  }
+
   if (initial?.qrPayload) {
     void chrome.runtime
       .sendMessage({
@@ -518,6 +567,15 @@ async function monitorBanglaQrOnReturnPage(): Promise<void> {
           url: window.location.href,
           txnId,
           lockTicketId,
+          showId,
+          seatIds: seatIds.length > 0 ? seatIds : undefined,
+          seatCategory,
+          movieTitle,
+          venueName,
+          hallName,
+          format,
+          showDate,
+          showTime,
           qrPayload: initial.qrPayload,
           amountPaisa: initial.amountPaisa,
           expiresAt: initial.payByUtc,

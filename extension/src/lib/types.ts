@@ -239,6 +239,7 @@ export interface PaymentHandoffState {
   tabId?: number;
   updatedAt: number;
   // Booking summary context shown alongside QR / payment link
+  showId?: string;
   seatIds?: string[];
   seatCategory?: string;
   movieTitle?: string;
