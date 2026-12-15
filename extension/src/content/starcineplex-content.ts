@@ -1271,6 +1271,12 @@ async function resumeDomBookingIfPending(): Promise<void> {
   if (turnstileNode && !hasTurnstileToken()) {
     turnstileNode.scrollIntoView({ behavior: 'smooth', block: 'center' });
     void chrome.runtime.sendMessage({ type: 'FOCUS_SENDER_TAB' }).catch(() => {});
+    void chrome.runtime
+      .sendMessage({
+        type: 'TURNSTILE_ATTENTION_REQUIRED',
+        payload: { seatIds: clickedIds, showId: job.showId },
+      })
+      .catch(() => {});
     showHud(
       'dom',
       'Security Check Required',
@@ -1343,9 +1349,9 @@ async function resumeDomBookingIfPending(): Promise<void> {
   };
   dismissPwaInstallBanner();
 
-  // Up to 2 attempts: if Star Cineplex rejects the first Continue right after Turnstile
-  // ("We could not hold ... Please tap the seat again, then Continue"), re-tap seats (or next open seats) & Continue once.
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // Up to 3 attempts: if Star Cineplex rejects Continue right after Turnstile
+  // ("We could not hold ... Please tap the seat again, then Continue"), re-tap seats (or next open seats) & Continue.
+  for (let attempt = 1; attempt <= 3; attempt++) {
     dismissPwaInstallBanner();
     const continueBtn = await waitForElement<HTMLButtonElement>(findContinueBtn, 8_000);
     if (!continueBtn) {
@@ -1373,7 +1379,7 @@ async function resumeDomBookingIfPending(): Promise<void> {
       await new Promise((r) => setTimeout(r, 80));
     }
 
-    if (holdError && attempt === 1 && hasTurnstileToken()) {
+    if (holdError && attempt < 3 && hasTurnstileToken()) {
       showHud('dom', 'Re-tapping Seats', `${holdError} — re-selecting seats...`, 'warn');
       let selectedCount = 0;
       const nextClicked: string[] = [];

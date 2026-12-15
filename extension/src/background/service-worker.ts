@@ -389,9 +389,29 @@ async function triggerScheduledLaunch(): Promise<void> {
   const sched = res[SCHEDULE_STATE_KEY] as ScheduledDropState | undefined;
   await cancelSchedule();
   if (!sched) return;
+
+  // Pre-ensure Star Cineplex tab & content script are alive before firing
+  const tab = await ensureCineplexTab().catch(() => null);
+  if (tab?.id !== undefined) {
+    const alive = await chrome.tabs
+      .sendMessage(tab.id, { type: 'CHECK_AUTH' })
+      .then(() => true)
+      .catch(() => false);
+    if (!alive) {
+      await chrome.scripting
+        .executeScript({ target: { tabId: tab.id }, files: ['content.js'] })
+        .catch(() => null);
+    }
+  }
+
   notifyUser('Scheduled Drop Started!', 'High-Speed Burst Sniper (2s) is now hunting seats.');
-  // Burst 2s for 3 minutes after launch, then relax to 10s polling
-  await activateSniper({ ...sched.prefs, burstMode: true, burstUntilMs: Date.now() + 180_000 });
+  // Burst ~2s for 5 minutes after launch, then relax to 10s polling until QR / Stop
+  await activateSniper({
+    ...sched.prefs,
+    cascadeFallback: sched.prefs.cascadeFallback ?? true,
+    burstMode: true,
+    burstUntilMs: Date.now() + 300_000,
+  });
 }
 
 async function triggerReauthFlow(reason: string): Promise<void> {
@@ -954,8 +974,8 @@ async function runSniperTick(): Promise<void> {
     if (prefs.titleKeyword?.trim()) {
       const movies = await fetchActiveMovies();
       keywordMovieIds = resolveKeywordMovieIds(movies, prefs.titleKeyword);
-      if (keywordMovieIds.length > 0) {
-        // movieId-scoped fetch can hide keyword movies; fetch all shows as the pool
+      if (keywordMovieIds.length > 0 || shows.length === 0) {
+        // movieId-scoped fetch can hide newly-released or renamed movies; fetch full live pool
         showsPool = await fetchShows();
       }
     }
@@ -1005,9 +1025,10 @@ async function runSniperTick(): Promise<void> {
             lastStatus: `Matched ${formatBdt(selection.totalPaisa)} > max ${formatBdt(maxTotalPaisa)}`,
           });
           clearBurstTimer();
+          const jitterMs = 150 + Math.floor(Math.random() * 300);
           burstTimerId = setTimeout(() => {
             void runSniperTick();
-          }, prefs.burstMode ? 2000 : 10_000);
+          }, (prefs.burstMode ? 2000 : 10_000) + jitterMs);
           return;
         }
         const auth = await checkAuthDirect();

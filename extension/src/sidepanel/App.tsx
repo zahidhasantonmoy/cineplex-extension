@@ -595,6 +595,14 @@ export function App() {
         setTimeout(() => {
           paymentSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
         }, 120);
+      } else if (message?.type === 'TURNSTILE_ATTENTION_REQUIRED') {
+        const data = (message.payload ?? {}) as { seatIds?: string[] };
+        const seatLabel = data.seatIds?.length ? ` (${data.seatIds.join(', ')})` : '';
+        triggerLoudAlarm(
+          'attention',
+          `Tick "Verify you are human" on /seats${seatLabel} — auto-checkout will resume immediately!`
+        );
+        addLog('warn', `Turnstile security check on /seats${seatLabel} — waiting for manual tick.`);
       } else if (message?.type === 'SPLIT_CONFIRM_REQUIRED' && message.payload) {
         const data = message.payload as { hold: ActiveHold; reason: string };
         setActiveHold(data.hold);

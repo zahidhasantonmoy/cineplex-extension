@@ -31,15 +31,42 @@ export function isWeekendDate(dateStr: string): boolean {
   return dow === 5 || dow === 6;
 }
 
-/** Resolve movie IDs whose title contains the keyword (case-insensitive). */
+function normalizeTitleForMatch(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[\u2018\u2019\u201C\u201D'"`:;!?.,()[\]{}\-–—_/\\]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Resolve movie IDs whose title matches any comma/pipe-separated alias in keyword.
+ * Resilient to slight title edits at release time (punctuation, format suffixes, word order).
+ */
 export function resolveKeywordMovieIds(
   movies: { id: string; title?: { en?: string; bn?: string } }[],
   keyword?: string
 ): string[] {
-  const kw = (keyword ?? '').trim().toLowerCase();
-  if (!kw) return [];
+  const raw = (keyword ?? '').trim();
+  if (!raw) return [];
+
+  const aliases = raw
+    .split(/[,|\n]+/)
+    .map((part) => normalizeTitleForMatch(part))
+    .filter(Boolean);
+  if (aliases.length === 0) return [];
+
   return movies
-    .filter((m) => `${m.title?.en ?? ''} ${m.title?.bn ?? ''}`.toLowerCase().includes(kw))
+    .filter((m) => {
+      const hay = normalizeTitleForMatch(`${m.title?.en ?? ''} ${m.title?.bn ?? ''}`);
+      if (!hay) return false;
+      const hayTokens = new Set(hay.split(' '));
+      return aliases.some((alias) => {
+        if (hay.includes(alias)) return true;
+        const aliasTokens = alias.split(' ').filter((t) => t.length >= 2);
+        return aliasTokens.length > 0 && aliasTokens.every((t) => hayTokens.has(t));
+      });
+    })
     .map((m) => m.id);
 }
 
